@@ -222,7 +222,7 @@ private fun RiderJobsView(vm: AppVm) {
                         Spacer(Modifier.height(10.dp))
                         if (o.status == OrderStatus.Ready) {
                             PrimaryButton("Accept Job & Confirm Pickup") {
-                                vm.setStatus(o.id, OrderStatus.InTransit)
+                                vm.acceptRiderJob(o.id)
                             }
                         } else {
                             // Handover PIN Verification

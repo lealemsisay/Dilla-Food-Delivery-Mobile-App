@@ -638,9 +638,10 @@ fun UserProfileScreen(
     vm: AppVm,
     onBack: () -> Unit
 ) {
+    val repository = remember { FirebaseRepository() }
     var fullName by remember { mutableStateOf(vm.userName) }
-    var phone by remember { mutableStateOf("+251 91 234 5678") }
-    var email by remember { mutableStateOf("user@dilla.edu.et") }
+    var phone by remember { mutableStateOf(repository.currentUserPhone ?: "+251 91 234 5678") }
+    var email by remember { mutableStateOf(repository.currentUserEmail ?: "user@dilla.edu.et") }
     var address by remember { mutableStateOf(vm.selectedAddress.addressText) }
     var landmark by remember { mutableStateOf(vm.selectedAddress.landmark) }
     var bio by remember { mutableStateOf("Food lover in Dilla Town & Campus.") }
@@ -648,28 +649,33 @@ fun UserProfileScreen(
     var hasCustomPhoto by remember { mutableStateOf(false) }
     var isUploading by remember { mutableStateOf(false) }
     var savedMsg by remember { mutableStateOf(false) }
-
-    val repository = remember { FirebaseRepository() }
+    var saveError by remember { mutableStateOf<String?>(null) }
 
     // Native Android System Gallery Picker Launcher
     val galleryLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
         if (uri != null) {
+            val uid = repository.currentUserId
             photoUri = uri
-            isUploading = true
             hasCustomPhoto = true
-            repository.uploadImage(
-                path = "profile_photos/${System.currentTimeMillis()}.jpg",
-                imageUri = uri,
-                onProgress = {},
-                onSuccess = {
-                    isUploading = false
-                },
-                onError = {
-                    isUploading = false
-                }
-            )
+
+            // Storage rules require an authenticated owner path. Keep the local
+            // preview working for the demo flow when no Firebase user exists.
+            isUploading = uid != null
+            if (uid != null) {
+                repository.uploadImage(
+                    path = "profile_photos/$uid/${System.currentTimeMillis()}.jpg",
+                    imageUri = uri,
+                    onProgress = {},
+                    onSuccess = {
+                        isUploading = false
+                    },
+                    onError = {
+                        isUploading = false
+                    }
+                )
+            }
         }
     }
 
@@ -733,9 +739,32 @@ fun UserProfileScreen(
                 Text("✓ Profile information saved successfully!", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = TertiaryColor)
             }
 
+            saveError?.let {
+                Text(it, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = PrimaryColor)
+            }
+
             PrimaryButton("Save Profile Changes") {
                 if (fullName.isNotBlank()) vm.userName = fullName.trim()
-                savedMsg = true
+                savedMsg = false
+                saveError = null
+                vm.updateAddress(vm.selectedAddress.copy(addressText = address, landmark = landmark))
+
+                val uid = repository.currentUserId
+                if (uid == null) {
+                    savedMsg = true
+                } else {
+                    repository.updateUserProfile(
+                        userId = uid,
+                        updates = mapOf(
+                            "name" to fullName.trim(),
+                            "phone" to phone,
+                            "email" to email,
+                            "bio" to bio
+                        ),
+                        onSuccess = { savedMsg = true },
+                        onError = { saveError = it.localizedMessage ?: "Could not save your profile." }
+                    )
+                }
             }
         }
     }

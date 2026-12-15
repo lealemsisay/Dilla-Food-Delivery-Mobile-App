@@ -1,8 +1,8 @@
 rules_version = '2';
+
 service firebase.storage {
   match /b/{bucket}/o {
 
-    // Helper functions
     function isAuthenticated() {
       return request.auth != null;
     }
@@ -11,22 +11,38 @@ service firebase.storage {
       return isAuthenticated() && request.auth.uid == userId;
     }
 
-    // Profile photos
-    match /profile_images/{userId}/{allPaths=**} {
-      allow read: if true;
-      allow write: if isOwner(userId);
+    function isDelete() {
+      return request.method == 'delete';
     }
 
-    // Restaurant & menu images
-    match /restaurant_images/{restaurantId}/{allPaths=**} {
-      allow read: if true;
-      allow write: if isAuthenticated();
-    }
-
-    // Rider & Restaurant verification documents
-    match /verification_docs/{userId}/{allPaths=**} {
+    match /profile_photos/{userId}/{fileName} {
       allow read: if isOwner(userId);
-      allow write: if isOwner(userId);
+      allow write: if isOwner(userId)
+        && (isDelete() || request.resource.size <= 5 * 1024 * 1024);
+    }
+
+    match /food_photos/{userId}/{fileName} {
+      allow read: if isAuthenticated();
+      allow write: if isOwner(userId)
+        && (isDelete() || request.resource.size <= 5 * 1024 * 1024);
+    }
+
+    match /restaurant_licences/{userId}/{fileName} {
+      allow read: if isOwner(userId) || isAdmin();
+      allow write: if isOwner(userId)
+        && (isDelete() || request.resource.size <= 10 * 1024 * 1024);
+    }
+
+    match /verification_docs/{userId}/{fileName} {
+      allow read: if isOwner(userId) || isAdmin();
+      allow write: if isOwner(userId)
+        && (isDelete() || request.resource.size <= 10 * 1024 * 1024);
+    }
+
+    match /diagnostics/{userId}/{fileName} {
+      allow read: if isOwner(userId);
+      allow write: if isOwner(userId)
+        && (isDelete() || request.resource.size <= 64 * 1024);
     }
   }
 }

@@ -123,7 +123,9 @@ data class PlacedOrder(
     val riderLat: Double = 6.4095,
     val riderLng: Double = 38.3110,
     val riderLastUpdated: String = "Updated 30s ago",
-    val rejectionReason: String = ""
+    val rejectionReason: String = "",
+    val restaurantId: String = "",
+    val riderUid: String = ""
 )
 
 data class Share(val person: Person, val subtotal: Int, val fees: Int) { val due get() = subtotal + fees }
@@ -140,6 +142,43 @@ data class NotificationModel(
     val orderId: String? = null,
     val restaurantId: String? = null,
     val createdAt: Long = System.currentTimeMillis()
+)
+
+/* ---------- Dynamic Registration Fields & Documents ---------- */
+enum class RegistrationFieldType(val label: String) {
+    ShortText("Short Text"),
+    LongText("Long Text"),
+    Number("Number"),
+    Email("Email"),
+    Phone("Phone"),
+    Date("Date"),
+    Dropdown("Dropdown"),
+    Radio("Radio Buttons"),
+    Checkbox("Checkboxes"),
+    FileAttachment("File Attachment")
+}
+
+data class RegistrationField(
+    val id: String = "",
+    val targetRole: Role = Role.Customer,
+    val label: String = "",
+    val description: String = "",
+    val placeholder: String = "",
+    val fieldType: RegistrationFieldType = RegistrationFieldType.ShortText,
+    val isRequired: Boolean = false,
+    val isEnabled: Boolean = true,
+    val sortOrder: Int = 0,
+    val options: List<String> = emptyList(),
+    val validationPattern: String = ""
+)
+
+data class LicenceDocument(
+    val path: String = "",
+    val downloadUrl: String = "",
+    val fileName: String = "",
+    val contentType: String = "",
+    val fileSizeBytes: Long = 0L,
+    val uploadedAt: Long = System.currentTimeMillis()
 )
 
 /* ---------- Phase 6: Admin Data Models ---------- */
@@ -162,12 +201,14 @@ data class RestaurantApplication(
     val cuisine: String,
     val phone: String,
     val address: String,
-    val status: String = "Pending", // "Pending", "Approved", "Rejected"
+    val status: String = "Pending", // "Pending", "Approved", "Rejected", "Suspended"
     val rejectionReason: String = "",
     val submittedAt: String = "Today, 10:15 AM",
     val docUrl: String = "gedeo_trade_license_2026.pdf",
     val licenseSubmitted: Boolean = true,
-    val customFieldsData: Map<String, String> = emptyMap()
+    val customFieldsData: Map<String, String> = emptyMap(),
+    val licensePath: String = "",
+    val licenseDetails: LicenceDocument? = null
 )
 
 data class RiderApplication(
@@ -374,6 +415,223 @@ class AppVm : ViewModel() {
     var role by mutableStateOf<Role?>(null)
     var userName by mutableStateOf("Kidus (Dilla Resident)")
 
+    // Real Firebase authentication session state.
+    val repository = FirebaseRepository()
+    var uid by mutableStateOf<String?>(null)
+    var accountStatus by mutableStateOf<String?>(null)
+    var sessionResolved by mutableStateOf(false)
+    var authError by mutableStateOf<String?>(null)
+
+    /** Last Firestore write error, shown by screens that surface sync problems. */
+    var syncError by mutableStateOf<String?>(null)
+
+    var newCustomerCount by mutableStateOf(0)
+
+    fun recordNewCustomerRegistration(uid: String, name: String, email: String, phone: String) {
+        newCustomerCount++
+        repository.recordCustomerRegistrationEvent(uid, name, email, phone)
+    }
+
+    fun acknowledgeNewCustomers() {
+        newCustomerCount = 0
+        repository.acknowledgeCustomerRegistrationEvents()
+    }
+
+    /**
+     * Restore the Firebase session after launch and resolve the account role
+     * and approval status from `users/{uid}`.
+     */
+    fun resolveSession(onResolved: (Role?, String?, String?) -> Unit) {
+        authError = null
+        sessionResolved = false
+        val currentUid = repository.currentUserId
+        if (currentUid == null) {
+            role = null
+            uid = null
+            accountStatus = null
+            sessionResolved = true
+            onResolved(null, null, null)
+            return
+        }
+
+        repository.loadUserProfile(
+            onSuccess = { profile ->
+                if (profile == null) {
+                    // First Google sign-in: create the Customer profile the
+                    // security rules allow, then resolve it normally.
+                    repository.ensureUserDocument(
+                        onSuccess = {
+                            uid = currentUid
+                            role = Role.Customer
+                            accountStatus = "Active"
+                            userName = "Google User"
+                            sessionResolved = true
+                            repository.registerFcmToken()
+                            loadPersistedCustomerData()
+                            loadRoleData(null)
+                            onResolved(role, accountStatus, null)
+                        },
+                        onError = { error ->
+                            finishWithError(currentUid, error, onResolved)
+                        }
+                    )
+                } else {
+                    applyProfile(currentUid, profile, onResolved)
+                }
+            },
+            onError = { error -> finishWithError(currentUid, error, onResolved) }
+        )
+    }
+
+    private fun applyProfile(
+        currentUid: String,
+        profile: Map<String, Any>,
+        onResolved: (Role?, String?, String?) -> Unit
+    ) {
+        uid = currentUid
+        val resolvedRole = Role.values().firstOrNull { it.name == profile["role"] } ?: Role.Customer
+        role = resolvedRole
+        accountStatus = (profile["status"] as? String) ?: "Active"
+        (profile["name"] as? String)?.takeIf { it.isNotBlank() }?.let { userName = it }
+        sessionResolved = true
+        repository.registerFcmToken()
+        loadPersistedCustomerData()
+        loadRoleData(profile)
+        onResolved(resolvedRole, accountStatus, null)
+    }
+
+    /**
+     * Pull the signed-in customer's saved addresses and orders from Firestore
+     * and merge them over the local demo state. Silent when signed out or on
+     * error; [syncError] records the failure for interested screens.
+     */
+    fun loadPersistedCustomerData() {
+        if (!repository.isAuthenticated) return
+        repository.loadDeliveryAddresses(
+            onSuccess = { remote ->
+                if (remote.isNotEmpty()) {
+                    savedAddresses.clear()
+                    savedAddresses.addAll(remote)
+                    val selected = remote.firstOrNull { it.isSelected } ?: remote.first()
+                    selectedAddressId = selected.id
+                }
+            },
+            onError = { syncError = it.localizedMessage }
+        )
+        repository.loadCustomerOrders(
+            onSuccess = { remote ->
+                mergeRemoteOrders(remote)
+            },
+            onError = { syncError = it.localizedMessage }
+        )
+    }
+
+    /** Firestore-backed accounts waiting for admin approval. */
+    val pendingAccounts = mutableStateListOf<PendingAccount>()
+
+    /** Load role-specific data after the session profile is resolved. */
+    private fun loadRoleData(profile: Map<String, Any>?) {
+        when (role) {
+            Role.Admin -> {
+                repository.loadPendingAccounts(
+                    onSuccess = { remote ->
+                        pendingAccounts.clear()
+                        pendingAccounts.addAll(remote)
+                    },
+                    onError = { syncError = it.localizedMessage }
+                )
+                repository.loadAuditLogs(
+                    onSuccess = { remote ->
+                        if (remote.isNotEmpty()) {
+                            auditLogs.clear()
+                            auditLogs.addAll(remote)
+                        }
+                    },
+                    onError = { syncError = it.localizedMessage }
+                )
+                repository.loadAllOrders(
+                    onSuccess = { remote -> mergeRemoteOrders(remote) },
+                    onError = { syncError = it.localizedMessage }
+                )
+            }
+            Role.Restaurant -> {
+                val name = (profile?.get("restaurantName") as? String)?.takeIf { it.isNotBlank() }
+                    ?: restaurant.name
+                if (restaurant.name != name) {
+                    restaurant = Demo.restaurants.firstOrNull { it.name == name }
+                        ?: restaurant.copy(name = name)
+                }
+                repository.loadRestaurantOrders(
+                    name,
+                    onSuccess = { remote -> mergeRemoteOrders(remote) },
+                    onError = { syncError = it.localizedMessage }
+                )
+            }
+            Role.Rider -> {
+                repository.loadRiderOrders(
+                    onSuccess = { remote -> mergeRemoteOrders(remote) },
+                    onError = { syncError = it.localizedMessage }
+                )
+            }
+            Role.Customer, null -> Unit
+        }
+    }
+
+    private fun mergeRemoteOrders(remote: List<PlacedOrder>) {
+        if (remote.isEmpty()) return
+        remote.forEach { remoteOrderIds.add(it.id) }
+        val merged = (remote + orders).distinctBy { it.id }
+        orders.clear()
+        orders.addAll(merged)
+    }
+
+    /** Admin action: approve a pending Firebase account. */
+    fun approveAccount(account: PendingAccount) {
+        repository.updateAccountStatus(
+            account.uid,
+            "Active",
+            onSuccess = {
+                pendingAccounts.removeAll { it.uid == account.uid }
+                addAuditLog("ACCOUNT_APPROVED", account.name, "Approved ${account.role} account ${account.email}")
+            },
+            onError = { syncError = it.localizedMessage }
+        )
+    }
+
+    /** Admin action: reject a pending Firebase account. */
+    fun rejectAccount(account: PendingAccount, reason: String = "Not approved by administrator") {
+        repository.updateAccountStatus(
+            account.uid,
+            "Rejected",
+            onSuccess = {
+                pendingAccounts.removeAll { it.uid == account.uid }
+                addAuditLog("ACCOUNT_REJECTED", account.name, "Reason: $reason")
+            },
+            onError = { syncError = it.localizedMessage }
+        )
+    }
+
+    private fun finishWithError(
+        currentUid: String,
+        error: Exception,
+        onResolved: (Role?, String?, String?) -> Unit
+    ) {
+        uid = currentUid
+        sessionResolved = true
+        val message = error.localizedMessage ?: error.message ?: error.javaClass.simpleName
+        authError = "Could not load your profile: $message"
+        onResolved(null, null, authError)
+    }
+
+    fun signOutAccount() {
+        repository.signOutCurrentUser()
+        role = null
+        uid = null
+        accountStatus = null
+        sessionResolved = false
+        authError = null
+    }
+
     // Notification System State
     val notifications = mutableStateListOf<NotificationModel>().apply {
         add(
@@ -463,24 +721,91 @@ class AppVm : ViewModel() {
     val customUserFields = mutableStateListOf<String>("Emergency Phone Number", "Preferred Delivery Slot")
     val customRestaurantFields = mutableStateListOf<String>("Trade License Number", "Tax Identification Number (TIN)", "Health & Safety Permit Code")
 
+    val dynamicRegistrationFields = mutableStateListOf<RegistrationField>().apply {
+        add(RegistrationField(id = "df_c1", targetRole = Role.Customer, label = "Emergency Phone Number", placeholder = "e.g. +251 911 223 344", fieldType = RegistrationFieldType.Phone, isRequired = false, isEnabled = true, sortOrder = 0))
+        add(RegistrationField(id = "df_c2", targetRole = Role.Customer, label = "Preferred Delivery Slot", placeholder = "e.g. Lunch (12-2 PM)", fieldType = RegistrationFieldType.ShortText, isRequired = false, isEnabled = true, sortOrder = 1))
+        add(RegistrationField(id = "df_r1", targetRole = Role.Restaurant, label = "Trade License Number", placeholder = "e.g. TL-88421", fieldType = RegistrationFieldType.ShortText, isRequired = true, isEnabled = true, sortOrder = 0))
+        add(RegistrationField(id = "df_r2", targetRole = Role.Restaurant, label = "Tax Identification Number (TIN)", placeholder = "e.g. TIN-908122", fieldType = RegistrationFieldType.ShortText, isRequired = true, isEnabled = true, sortOrder = 1))
+        add(RegistrationField(id = "df_r3", targetRole = Role.Restaurant, label = "Health & Safety Permit Code", placeholder = "e.g. HS-2026-99", fieldType = RegistrationFieldType.ShortText, isRequired = false, isEnabled = true, sortOrder = 2))
+    }
+
+    init {
+        repository.listenRegistrationFields(
+            onUpdate = { fields ->
+                if (fields.isNotEmpty()) {
+                    dynamicRegistrationFields.clear()
+                    dynamicRegistrationFields.addAll(fields)
+                }
+            }
+        )
+    }
+
+    fun saveDynamicRegistrationField(field: RegistrationField) {
+        val targetId = if (field.id.isBlank()) "df_${System.currentTimeMillis()}" else field.id
+        val updatedField = field.copy(id = targetId)
+        val idx = dynamicRegistrationFields.indexOfFirst { it.id == targetId }
+        if (idx >= 0) {
+            dynamicRegistrationFields[idx] = updatedField
+        } else {
+            dynamicRegistrationFields.add(updatedField)
+        }
+        dynamicRegistrationFields.sortBy { it.sortOrder }
+        repository.saveRegistrationField(updatedField, {}, {})
+    }
+
+    fun deleteDynamicRegistrationField(fieldId: String) {
+        dynamicRegistrationFields.removeAll { it.id == fieldId }
+        repository.deleteRegistrationField(fieldId, {}, {})
+    }
+
     fun addCustomUserField(fieldName: String) {
         if (fieldName.isNotBlank() && fieldName !in customUserFields) {
             customUserFields.add(fieldName.trim())
+            saveDynamicRegistrationField(
+                RegistrationField(
+                    id = "df_${System.currentTimeMillis()}",
+                    targetRole = Role.Customer,
+                    label = fieldName.trim(),
+                    fieldType = RegistrationFieldType.ShortText,
+                    isRequired = false,
+                    isEnabled = true,
+                    sortOrder = dynamicRegistrationFields.count { it.targetRole == Role.Customer }
+                )
+            )
         }
     }
 
     fun removeCustomUserField(fieldName: String) {
         customUserFields.remove(fieldName)
+        val target = dynamicRegistrationFields.firstOrNull { it.targetRole == Role.Customer && it.label == fieldName }
+        if (target != null) {
+            deleteDynamicRegistrationField(target.id)
+        }
     }
 
     fun addCustomRestaurantField(fieldName: String) {
         if (fieldName.isNotBlank() && fieldName !in customRestaurantFields) {
             customRestaurantFields.add(fieldName.trim())
+            saveDynamicRegistrationField(
+                RegistrationField(
+                    id = "df_${System.currentTimeMillis()}",
+                    targetRole = Role.Restaurant,
+                    label = fieldName.trim(),
+                    fieldType = RegistrationFieldType.ShortText,
+                    isRequired = true,
+                    isEnabled = true,
+                    sortOrder = dynamicRegistrationFields.count { it.targetRole == Role.Restaurant }
+                )
+            )
         }
     }
 
     fun removeCustomRestaurantField(fieldName: String) {
         customRestaurantFields.remove(fieldName)
+        val target = dynamicRegistrationFields.firstOrNull { it.targetRole == Role.Restaurant && it.label == fieldName }
+        if (target != null) {
+            deleteDynamicRegistrationField(target.id)
+        }
     }
 
     // Customer Favorites State Management
@@ -521,13 +846,16 @@ class AppVm : ViewModel() {
         savedAddresses.indices.forEach { i ->
             savedAddresses[i] = savedAddresses[i].copy(isSelected = savedAddresses[i].id == newAddr.id)
         }
+        persistAddress(newAddr)
     }
 
     fun updateAddress(address: DeliveryAddress) {
         val idx = savedAddresses.indexOfFirst { it.id == address.id }
         if (idx >= 0) {
             val inZone = DeliveryZoneConfig.isCoordinatesInZone(address.latitude, address.longitude)
-            savedAddresses[idx] = address.copy(isInsideServiceZone = inZone)
+            val updated = address.copy(isInsideServiceZone = inZone)
+            savedAddresses[idx] = updated
+            persistAddress(updated)
         }
     }
 
@@ -536,6 +864,17 @@ class AppVm : ViewModel() {
         if (selectedAddressId == id && savedAddresses.isNotEmpty()) {
             selectAddress(savedAddresses.first().id)
         }
+        if (repository.isAuthenticated) {
+            repository.deleteDeliveryAddress(id, onError = { syncError = it.localizedMessage })
+        }
+    }
+
+    private fun persistAddress(address: DeliveryAddress) {
+        if (!repository.isAuthenticated) return
+        repository.saveDeliveryAddress(
+            address.copy(userId = repository.currentUserId ?: address.userId),
+            onError = { syncError = it.localizedMessage }
+        )
     }
 
     /* ---------- Phase 4: Restaurant Management State ---------- */
@@ -565,6 +904,14 @@ class AppVm : ViewModel() {
         if (idx >= 0) {
             orders[idx] = orders[idx].copy(status = OrderStatus.Rejected, rejectionReason = reason)
         }
+        if (orderId in remoteOrderIds) {
+            repository.updateOrderStatus(
+                orderId,
+                OrderStatus.Rejected,
+                extra = mapOf("rejectionReason" to reason),
+                onError = { syncError = it.localizedMessage }
+            )
+        }
     }
 
     /* ---------- Phase 6: Admin Management State ---------- */
@@ -581,6 +928,15 @@ class AppVm : ViewModel() {
             val app = restaurantApplications[idx]
             restaurantApplications[idx] = app.copy(status = "Approved")
             addAuditLog("RESTAURANT_APPROVED", app.name, "Approved vendor application for ${app.ownerName}")
+
+            repository.updateAccountStatus(app.id, "Approved", {}, {})
+
+            sendNotification(
+                title = "Restaurant Approved! 🎉",
+                message = "Congratulations! Your restaurant '${app.name}' has been approved by System Admin. You can now access your restaurant dashboard.",
+                role = Role.Restaurant,
+                restaurantId = app.id
+            )
 
             // Trigger New Restaurant Announcement Notification to Customers
             sendNotification(
@@ -599,6 +955,16 @@ class AppVm : ViewModel() {
             val app = restaurantApplications[idx]
             restaurantApplications[idx] = app.copy(status = "Rejected", rejectionReason = reason)
             addAuditLog("RESTAURANT_REJECTED", app.name, "Reason: $reason")
+
+            repository.updateAccountStatus(app.id, "Rejected", {}, {})
+            repository.updateUserProfile(app.id, mapOf("rejectionReason" to reason), {}, {})
+
+            sendNotification(
+                title = "Restaurant Application Update",
+                message = "Your application for '${app.name}' was not approved by System Admin. Reason: $reason",
+                role = Role.Restaurant,
+                restaurantId = app.id
+            )
         }
     }
 
@@ -670,6 +1036,9 @@ class AppVm : ViewModel() {
             details = details
         )
         auditLogs.add(0, newLog)
+        if (repository.isAuthenticated) {
+            repository.writeAuditLog(action, targetRecord, details)
+        }
     }
 
     val me = Person("me", "Kidus (You)", PrimaryColor, "Host", "Host")
@@ -713,6 +1082,9 @@ class AppVm : ViewModel() {
         )
     }
     private var counter = 88220
+
+    /** Order ids known to exist in Firestore, so status changes persist only for real records. */
+    private val remoteOrderIds = mutableSetOf<String>()
 
     val participants: List<Person>
         get() = if (groupMode) listOf(me) + people.filter { it.id in selected } else listOf(me)
@@ -783,10 +1155,21 @@ class AppVm : ViewModel() {
             vehiclePlate = "ET-3-4819 (TVS Motor)",
             riderLat = restaurant.lat,
             riderLng = restaurant.lng,
-            riderLastUpdated = "Rider Assigned"
+            riderLastUpdated = "Rider Assigned",
+            restaurantId = restaurant.id
         )
         orders.add(0, newOrder)
         cart.clear(); activeId = "me"
+
+        // Persist the order when a Firebase session exists. The local order is
+        // kept either way so the demo flow still works while offline.
+        if (repository.isAuthenticated) {
+            repository.placeOrder(
+                newOrder,
+                onSuccess = { orderId -> remoteOrderIds.add(orderId) },
+                onError = { syncError = it.localizedMessage }
+            )
+        }
 
         // Trigger Order Placed Notification
         sendNotification(
@@ -802,11 +1185,50 @@ class AppVm : ViewModel() {
 
     fun order(id: String) = orders.firstOrNull { it.id == id }
 
+    /**
+     * Rider accepts a ready order: assigns the rider locally and persists the
+     * assignment together with the InTransit status.
+     */
+    fun acceptRiderJob(orderId: String) {
+        val idx = orders.indexOfFirst { it.id == orderId }
+        if (idx < 0) return
+        val riderUid = repository.currentUserId ?: ""
+        val riderName = userName
+        val riderPhone = repository.currentUserPhone ?: ""
+        orders[idx] = orders[idx].copy(
+            status = OrderStatus.InTransit,
+            riderUid = riderUid,
+            riderName = riderName,
+            riderPhone = riderPhone,
+            riderLastUpdated = "Just now"
+        )
+        if (orderId in remoteOrderIds) {
+            repository.updateOrderStatus(
+                orderId,
+                OrderStatus.InTransit,
+                extra = mapOf(
+                    "riderUid" to riderUid,
+                    "riderName" to riderName,
+                    "riderPhone" to riderPhone,
+                    "riderLastUpdated" to "Just now"
+                ),
+                onError = { syncError = it.localizedMessage }
+            )
+        }
+    }
+
     fun setStatus(id: String, s: OrderStatus) {
         val i = orders.indexOfFirst { it.id == id }
         if (i >= 0) {
             val oldStatus = orders[i].status
             orders[i] = orders[i].copy(status = s)
+            if (id in remoteOrderIds && oldStatus != s) {
+                repository.updateOrderStatus(
+                    id,
+                    s,
+                    onError = { syncError = it.localizedMessage }
+                )
+            }
             if (oldStatus != s) {
                 val title = when (s) {
                     OrderStatus.Accepted -> "Order Confirmed! 👨‍🍳"

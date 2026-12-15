@@ -470,17 +470,23 @@ private fun RestaurantMenuView(vm: AppVm) {
             contract = ActivityResultContracts.GetContent()
         ) { uri: Uri? ->
             if (uri != null && foodPhotoUrls.size < 7) {
-                repository.uploadImage(
-                    path = "food_photos/${System.currentTimeMillis()}.jpg",
-                    imageUri = uri,
-                    onProgress = {},
-                    onSuccess = { downloadUrl ->
-                        foodPhotoUrls.add(downloadUrl)
-                    },
-                    onError = {
-                        foodPhotoUrls.add(uri.toString())
-                    }
-                )
+                val uid = repository.currentUserId
+                if (uid == null) {
+                    // Storage rules require an authenticated owner path.
+                    foodPhotoUrls.add(uri.toString())
+                } else {
+                    repository.uploadImage(
+                        path = "food_photos/$uid/${System.currentTimeMillis()}.jpg",
+                        imageUri = uri,
+                        onProgress = {},
+                        onSuccess = { downloadUrl ->
+                            foodPhotoUrls.add(downloadUrl)
+                        },
+                        onError = {
+                            foodPhotoUrls.add(uri.toString())
+                        }
+                    )
+                }
             }
         }
 

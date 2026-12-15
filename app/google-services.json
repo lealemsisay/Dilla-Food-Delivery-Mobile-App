@@ -12,7 +12,20 @@
           "package_name": "com.dilla.food"
         }
       },
-      "oauth_client": [],
+      "oauth_client": [
+        {
+          "client_id": "413354812305-k62o8489l8klv227vrbtr4oqlultd0sd.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.dilla.food",
+            "certificate_hash": "ffe60e49e190bc255172824402caa589134176eb"
+          }
+        },
+        {
+          "client_id": "413354812305-3iqu63seb5ud3hsfs32hievia8b8v6g4.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
       "api_key": [
         {
           "current_key": "AIzaSyCmrNZczoAIx_y3xW8gO9mQcMI6OcwMIXw"
@@ -20,7 +33,12 @@
       ],
       "services": {
         "appinvite_service": {
-          "other_platform_oauth_client": []
+          "other_platform_oauth_client": [
+            {
+              "client_id": "413354812305-3iqu63seb5ud3hsfs32hievia8b8v6g4.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
         }
       }
     }

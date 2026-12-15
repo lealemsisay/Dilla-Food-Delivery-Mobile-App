@@ -1,4 +1,5 @@
 import java.util.Properties
+import groovy.json.JsonSlurper
 
 val localProperties = Properties()
 val localPropertiesFile = rootProject.file("local.properties")
@@ -6,6 +7,19 @@ if (localPropertiesFile.exists()) {
     localProperties.load(localPropertiesFile.inputStream())
 }
 val tomTomApiKey = localProperties.getProperty("tomtom.api.key") ?: ""
+
+// Resolve the Google Sign-In web client ID from google-services.json when the
+// Firebase Console has registered an OAuth web client for this Android app.
+val googleWebClientId: String = runCatching {
+    val googleServices = rootProject.file("app/google-services.json")
+    if (!googleServices.exists()) return@runCatching ""
+    val root = JsonSlurper().parse(googleServices) as Map<*, *>
+    val client = (root["client"] as List<*>).firstOrNull() as? Map<*, *> ?: return@runCatching ""
+    val oauthClients = client["oauth_client"] as? List<*> ?: return@runCatching ""
+    oauthClients.mapNotNull { it as? Map<*, *> }
+        .firstOrNull { (it["client_type"] as? Number)?.toInt() == 3 }
+        ?.get("client_id") as? String ?: ""
+}.getOrDefault("")
 
 plugins {
     id("com.android.application")
@@ -25,6 +39,7 @@ android {
         versionName = "1.0"
 
         buildConfigField("String", "TOMTOM_API_KEY", "\"$tomTomApiKey\"")
+        buildConfigField("String", "GOOGLE_WEB_CLIENT_ID", "\"$googleWebClientId\"")
         manifestPlaceholders["TOMTOM_API_KEY"] = tomTomApiKey
     }
 
@@ -49,6 +64,7 @@ android {
     }
 
     composeOptions {
+        // Must match Kotlin 1.9.24 (Compose compiler is bundled with Kotlin < 2.0)
         kotlinCompilerExtensionVersion = "1.5.14"
     }
 
@@ -77,6 +93,11 @@ dependencies {
     implementation("com.google.firebase:firebase-firestore")
     implementation("com.google.firebase:firebase-storage")
     implementation("com.google.firebase:firebase-messaging")
+    implementation("com.google.firebase:firebase-functions")
+
+    // Google Sign-In (compatible with compileSdk 34 / AGP 8.5.2)
+    implementation("com.google.android.gms:play-services-auth:21.1.1")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
+    testImplementation("junit:junit:4.13.2")
 }

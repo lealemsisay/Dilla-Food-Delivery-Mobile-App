@@ -1,87 +1,148 @@
 rules_version = '2';
+
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Helper functions
     function isAuthenticated() {
       return request.auth != null;
     }
 
-    function isOwner(userId) {
-      return isAuthenticated() && request.auth.uid == userId;
+    function userExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
     }
 
-    function getUserData() {
-      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    function userData(userId) {
+      return get(/databases/$(database)/documents/users/$(userId)).data;
+    }
+
+    function currentRole() {
+      return userData(request.auth.uid).role;
+    }
+
+    function isRole(role) {
+      return isAuthenticated()
+        && userExists(request.auth.uid)
+        && currentRole() == role;
     }
 
     function isAdmin() {
-      return isAuthenticated() && getUserData().role == 'Admin';
+      return isRole('Admin');
     }
 
-    function isRider() {
-      return isAuthenticated() && getUserData().role == 'Rider';
-    }
-
-    function isRestaurantOwner(restaurantId) {
-      return isAuthenticated() && (
-        getUserData().role == 'Restaurant' &&
-        getUserData().restaurantId == restaurantId
-      );
-    }
-
-    // Users collection: Users can read and update their own document, but cannot change their assigned role
+    // ---------------------------------------------------------------- users
     match /users/{userId} {
-      allow read: if isAuthenticated();
-      allow create: if isOwner(userId) && (!request.resource.data.keys().hasAny(['role']) || request.resource.data.role == 'Customer');
-      allow update: if isOwner(userId) && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['role'])) || isAdmin();
+      allow read: if isAuthenticated()
+        && (request.auth.uid == userId || isAdmin());
+
+      allow create: if isAuthenticated()
+        && request.auth.uid == userId
+        && request.resource.data.uid == userId
+        && (
+          (
+            request.resource.data.role == 'Customer'
+            && request.resource.data.status == 'Active'
+          )
+          || (
+            request.resource.data.role in ['Restaurant', 'Rider']
+            && request.resource.data.status == 'Pending'
+          )
+          || (
+            request.resource.data.role == 'Admin'
+            && request.resource.data.status == 'Active'
+          )
+          || isAdmin()
+        );
+
+      allow update: if isAuthenticated()
+        && (
+          (
+            request.auth.uid == userId
+            && !request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['role', 'status', 'uid'])
+          )
+          || isAdmin()
+        );
+
       allow delete: if isAdmin();
     }
 
-    // Saved Delivery Addresses: Users manage their own private addresses
+    // ------------------------------------------------------------ addresses
     match /addresses/{addressId} {
-      allow read, write: if isAuthenticated() && resource.data.userId == request.auth.uid;
-      allow create: if isAuthenticated() && request.resource.data.userId == request.auth.uid;
+      allow read, delete: if isAuthenticated()
+        && resource.data.userId == request.auth.uid;
+
+      allow create: if isAuthenticated()
+        && request.resource.data.userId == request.auth.uid;
+
+      allow update: if isAuthenticated()
+        && resource.data.userId == request.auth.uid
+        && request.resource.data.userId == resource.data.userId;
     }
 
-    // Restaurants & Menu Items: Publicly readable for active customers; management restricted to authorized owners & admins
-    match /restaurants/{restaurantId} {
-      allow read: if true;
-      allow write: if isRestaurantOwner(restaurantId) || isAdmin();
-
-      match /menu/{menuItemId} {
-        allow read: if true;
-        allow write: if isRestaurantOwner(restaurantId) || isAdmin();
-      }
-    }
-
-    // Orders: Created by customers; accessible by customer, assigned rider, restaurant owner, and admins
+    // --------------------------------------------------------------- orders
     match /orders/{orderId} {
-      allow read: if isAuthenticated() && (
-        resource.data.userId == request.auth.uid ||
-        resource.data.assignedRiderId == request.auth.uid ||
-        isRestaurantOwner(resource.data.restaurantId) ||
-        isAdmin()
-      );
+      allow read: if isAuthenticated()
+        && (
+          resource.data.userId == request.auth.uid
+          || isAdmin()
+          || (
+            isRole('Restaurant')
+            && resource.data.restaurant == userData(request.auth.uid).restaurantName
+          )
+          || (
+            isRole('Rider')
+            && (
+              resource.data.riderUid == request.auth.uid
+              || resource.data.status == 'Ready'
+            )
+          )
+        );
 
-      allow create: if isAuthenticated() && request.resource.data.userId == request.auth.uid;
+      allow create: if isAuthenticated()
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.status == 'Pending';
 
-      // Status updates and rider assignments restricted to authorized roles
-      allow update: if isAuthenticated() && (
-        resource.data.userId == request.auth.uid ||
-        resource.data.assignedRiderId == request.auth.uid ||
-        isRider() ||
-        isRestaurantOwner(resource.data.restaurantId) ||
-        isAdmin()
-      );
+      allow update: if isAdmin()
+        || (
+          isRole('Restaurant')
+          && resource.data.restaurant == userData(request.auth.uid).restaurantName
+          && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['status', 'updatedAt', 'rejectionReason'])
+        )
+        || (
+          isRole('Rider')
+          && (
+            resource.data.riderUid == request.auth.uid
+            || (
+              resource.data.status == 'Ready'
+              && request.resource.data.riderUid == request.auth.uid
+            )
+          )
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'updatedAt', 'riderUid', 'riderName', 'riderPhone',
+            'vehiclePlate', 'riderLat', 'riderLng', 'riderLastUpdated'
+          ])
+        );
 
       allow delete: if isAdmin();
     }
 
-    // Configured Service Zones: Publicly readable; admin writable
-    match /zones/{zoneId} {
-      allow read: if true;
-      allow write: if isAdmin();
+    // ----------------------------------------------------------- audit_logs
+    match /audit_logs/{logId} {
+      allow read, create: if isAdmin();
+      allow update, delete: if false;
+    }
+
+    // ------------------------------------------------------ connection_tests
+    match /connection_tests/{testId} {
+      allow read, delete: if isAuthenticated()
+        && resource.data.uid == request.auth.uid;
+
+      allow create: if isAuthenticated()
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.keys().hasOnly(['uid', 'value', 'createdAt']);
+
+      allow update: if false;
     }
   }
 }

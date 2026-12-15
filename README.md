@@ -14,8 +14,9 @@
 Use one device and sign out/in as each role to see an order move through the whole flow.
 
 ## What is NOT done yet (needs your decisions/accounts)
-- **Firebase**: add `google-services.json`, the Google Services Gradle plugin and Firebase BOM, then replace the in-memory state in
-  `data/Models.kt` (`AppVm`, `Demo`) with repositories (Auth, Firestore, Storage, FCM). Starter rules: `firebase/firestore.rules`.
+- **Firebase Console provisioning**: the app code is integrated with Firebase Auth (email/password, Google, phone OTP), Firestore,
+  Storage and FCM, but the project still needs Authentication enabled, Firestore and Storage created, rules deployed, an OAuth web
+  client, and Functions deployed. See `FIREBASE_PHASE1_VERIFICATION.md` for the exact steps and current status.
 - Sample restaurants/menu/friends in `Demo` are placeholders - remove once Firestore data exists.
 - Digital payments (provider not chosen), maps/live GPS, geofence zones, push notifications, Cloud Functions for server-side pricing, scheduling jobs and group finalization.
 - Food photos: emoji tiles are used; load real images from Cloud Storage (e.g. Coil) later.

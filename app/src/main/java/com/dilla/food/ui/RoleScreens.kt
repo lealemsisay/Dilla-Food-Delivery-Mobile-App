@@ -31,7 +31,8 @@ fun AdminScreen(
     vm: AppVm,
     onOpenProfile: () -> Unit = {},
     onOpenChangePass: () -> Unit = {},
+    onOpenFirebaseDiagnostics: () -> Unit = {},
     onSignOut: () -> Unit
 ) {
-    AdminMainShell(vm, onOpenProfile, onOpenChangePass, onSignOut)
+    AdminMainShell(vm, onOpenProfile, onOpenChangePass, onOpenFirebaseDiagnostics, onSignOut)
 }

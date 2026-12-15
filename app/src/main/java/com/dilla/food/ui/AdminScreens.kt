@@ -15,11 +15,13 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
+import com.dilla.food.BuildConfig
 import com.dilla.food.data.*
 
 @Composable
@@ -27,6 +29,7 @@ fun AdminMainShell(
     vm: AppVm,
     onOpenProfile: () -> Unit = {},
     onOpenChangePass: () -> Unit = {},
+    onOpenFirebaseDiagnostics: () -> Unit = {},
     onSignOut: () -> Unit
 ) {
     var selectedTab by remember { mutableStateOf(0) }
@@ -147,7 +150,7 @@ fun AdminMainShell(
                     6 -> AdminZonesView(vm)
                     7 -> AdminReportsView(vm)
                     8 -> AdminAuditView(vm)
-                    else -> AdminSettingsView(vm, onSignOut)
+                    else -> AdminSettingsView(vm, onOpenFirebaseDiagnostics, onSignOut)
                 }
             }
         }
@@ -258,6 +261,31 @@ private fun AdminCustomersView(vm: AppVm) {
     }
 }
 
+/* ---------- Firebase account approvals (users/{uid} with status Pending) ---------- */
+@Composable
+private fun PendingFirebaseAccounts(vm: AppVm, roleFilter: String) {
+    val accounts = vm.pendingAccounts.filter { it.role == roleFilter }
+    if (accounts.isEmpty()) return
+
+    Text("Firebase Accounts Awaiting Approval", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = InkColor)
+    accounts.forEach { account ->
+        SoftCard {
+            Text(account.name, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = InkColor)
+            Text(
+                "Role: ${account.role} · Phone: ${account.phone.ifBlank { "-" }}",
+                fontSize = 12.sp,
+                color = GrayColor
+            )
+            Text("Email: ${account.email.ifBlank { "-" }}", fontSize = 12.sp, color = GrayColor)
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PrimaryButton("Approve Account", Modifier.weight(1f)) { vm.approveAccount(account) }
+                OutlineButton("Reject Account", Modifier.weight(1f)) { vm.rejectAccount(account) }
+            }
+        }
+    }
+}
+
 /* ---------- 3. Restaurant Management View ---------- */
 @Composable
 private fun AdminRestaurantsView(vm: AppVm) {
@@ -271,6 +299,7 @@ private fun AdminRestaurantsView(vm: AppVm) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        PendingFirebaseAccounts(vm, "Restaurant")
         Text("Pending Restaurant Registrations", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = InkColor)
 
         val pendingApps = vm.restaurantApplications.filter { it.status == "Pending" }
@@ -369,6 +398,7 @@ private fun AdminRidersView(vm: AppVm) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        PendingFirebaseAccounts(vm, "Rider")
         Text("Pending Rider Registrations", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = InkColor)
 
         val pendingRiders = vm.riderApplications.filter { it.status == "Pending" }
@@ -775,7 +805,11 @@ private fun AdminAuditView(vm: AppVm) {
 
 /* ---------- 10. Admin Settings & Dynamic Input Fields Configurator ---------- */
 @Composable
-private fun AdminSettingsView(vm: AppVm, onSignOut: () -> Unit) {
+private fun AdminSettingsView(
+    vm: AppVm,
+    onOpenFirebaseDiagnostics: () -> Unit,
+    onSignOut: () -> Unit
+) {
     var serviceFeeInput by remember { mutableStateOf("10") }
     var newUserFieldInput by remember { mutableStateOf("") }
     var newRestaurantFieldInput by remember { mutableStateOf("") }
@@ -793,79 +827,8 @@ private fun AdminSettingsView(vm: AppVm, onSignOut: () -> Unit) {
             Text("Authorized Scope: Dilla Town & Campus Network", fontSize = 11.sp, color = PrimaryColor, fontWeight = FontWeight.Bold)
         }
 
-        // Dynamic User Input Fields Configurator
-        SoftCard {
-            Text("Required Customer Profile Input Fields", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = InkColor)
-            Spacer(Modifier.height(6.dp))
-            vm.customUserFields.forEach { field ->
-                Row(
-                    Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("• $field", fontSize = 12.sp, color = InkColor)
-                    IconButton(onClick = { vm.removeCustomUserField(field) }, modifier = Modifier.size(24.dp)) {
-                        Icon(Icons.Default.Delete, contentDescription = "Remove", tint = PrimaryColor, modifier = Modifier.size(16.dp))
-                    }
-                }
-            }
-            Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(
-                    value = newUserFieldInput,
-                    onValueChange = { newUserFieldInput = it },
-                    label = { Text("New Customer Field Name") },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f)
-                )
-                Spacer(Modifier.width(8.dp))
-                Button(
-                    onClick = {
-                        vm.addCustomUserField(newUserFieldInput)
-                        newUserFieldInput = ""
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = PrimaryColor)
-                ) {
-                    Text("Add", fontWeight = FontWeight.Bold)
-                }
-            }
-        }
-
-        // Dynamic Restaurant Input Fields Configurator
-        SoftCard {
-            Text("Required Restaurant Registration Fields", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = InkColor)
-            Spacer(Modifier.height(6.dp))
-            vm.customRestaurantFields.forEach { field ->
-                Row(
-                    Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("• $field", fontSize = 12.sp, color = InkColor)
-                    IconButton(onClick = { vm.removeCustomRestaurantField(field) }, modifier = Modifier.size(24.dp)) {
-                        Icon(Icons.Default.Delete, contentDescription = "Remove", tint = PrimaryColor, modifier = Modifier.size(16.dp))
-                    }
-                }
-            }
-            Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(
-                    value = newRestaurantFieldInput,
-                    onValueChange = { newRestaurantFieldInput = it },
-                    label = { Text("New Restaurant Field Name") },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f)
-                )
-                Spacer(Modifier.width(8.dp))
-                Button(
-                    onClick = {
-                        vm.addCustomRestaurantField(newRestaurantFieldInput)
-                        newRestaurantFieldInput = ""
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = PrimaryColor)
-                ) {
-                    Text("Add", fontWeight = FontWeight.Bold)
-                }
-            }
-        }
+        // Dynamic Registration Fields Configurator (Form Builder)
+        AdminFormBuilderSection(vm = vm)
 
         SoftCard {
             Text("Global Fee Configuration", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = InkColor)
@@ -880,6 +843,20 @@ private fun AdminSettingsView(vm: AppVm, onSignOut: () -> Unit) {
             Spacer(Modifier.height(8.dp))
             PrimaryButton("Save Fee Settings") {
                 vm.addAuditLog("FEE_CONFIG_UPDATED", "Global Service Fee", "Set to $serviceFeeInput ETB")
+            }
+        }
+
+        if (BuildConfig.DEBUG) {
+            SoftCard {
+                Text("Developer Diagnostics", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = InkColor)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Debug builds only. Runs real Firebase initialization, Auth, Firestore, Storage, and FCM checks.",
+                    fontSize = 11.sp,
+                    color = GrayColor
+                )
+                Spacer(Modifier.height(8.dp))
+                PrimaryButton("Open Firebase Diagnostics", onClick = onOpenFirebaseDiagnostics)
             }
         }
 
@@ -929,4 +906,350 @@ private fun ReportRow(label: String, value: String) {
         Text(label, fontSize = 12.sp, color = GrayColor)
         Text(value, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = InkColor)
     }
+}
+
+/* ---------- Admin Form Builder Section ---------- */
+@Composable
+private fun AdminFormBuilderSection(vm: AppVm) {
+    var selectedRole by remember { mutableStateOf(Role.Customer) }
+    var fieldToEdit by remember { mutableStateOf<RegistrationField?>(null) }
+    var showEditDialog by remember { mutableStateOf(false) }
+
+    val fieldsForRole = vm.dynamicRegistrationFields
+        .filter { it.targetRole == selectedRole }
+        .sortedBy { it.sortOrder }
+
+    SoftCard {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column {
+                Text("Dynamic Form Builder", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = InkColor)
+                Text("Manage registration input fields dynamically", fontSize = 11.sp, color = GrayColor)
+            }
+            Button(
+                onClick = {
+                    fieldToEdit = RegistrationField(
+                        id = "",
+                        targetRole = selectedRole,
+                        sortOrder = fieldsForRole.size
+                    )
+                    showEditDialog = true
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = PrimaryColor)
+            ) {
+                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Add Field", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            listOf(Role.Customer, Role.Restaurant, Role.Rider).forEach { r ->
+                FilterChip(
+                    selected = selectedRole == r,
+                    onClick = { selectedRole = r },
+                    label = { Text("${r.label} Form (${vm.dynamicRegistrationFields.count { it.targetRole == r }})", fontSize = 11.sp) }
+                )
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+        if (fieldsForRole.isEmpty()) {
+            Text(
+                "No fields configured for ${selectedRole.label} registration yet. Click 'Add Field' to create one.",
+                fontSize = 12.sp,
+                color = GrayColor,
+                modifier = Modifier.padding(vertical = 12.dp)
+            )
+        } else {
+            fieldsForRole.forEachIndexed { index, field ->
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    color = SurfaceContainer
+                ) {
+                    Column(Modifier.padding(10.dp)) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                Text("#${field.sortOrder + 1}", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = GrayColor)
+                                Spacer(Modifier.width(6.dp))
+                                Text(field.label, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = InkColor)
+                                Spacer(Modifier.width(6.dp))
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = PrimaryColor.copy(alpha = 0.12f)
+                                ) {
+                                    Text(
+                                        field.fieldType.label,
+                                        Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = PrimaryColor
+                                    )
+                                }
+                                if (field.isRequired) {
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("*Required", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = PrimaryColor)
+                                }
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(
+                                    onClick = {
+                                        if (index > 0) {
+                                            val prev = fieldsForRole[index - 1]
+                                            vm.saveDynamicRegistrationField(field.copy(sortOrder = prev.sortOrder))
+                                            vm.saveDynamicRegistrationField(prev.copy(sortOrder = field.sortOrder))
+                                        }
+                                    },
+                                    enabled = index > 0,
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Move Up", modifier = Modifier.size(18.dp))
+                                }
+                                IconButton(
+                                    onClick = {
+                                        if (index < fieldsForRole.size - 1) {
+                                            val next = fieldsForRole[index + 1]
+                                            vm.saveDynamicRegistrationField(field.copy(sortOrder = next.sortOrder))
+                                            vm.saveDynamicRegistrationField(next.copy(sortOrder = field.sortOrder))
+                                        }
+                                    },
+                                    enabled = index < fieldsForRole.size - 1,
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Move Down", modifier = Modifier.size(18.dp))
+                                }
+                                Switch(
+                                    checked = field.isEnabled,
+                                    onCheckedChange = { isChecked ->
+                                        vm.saveDynamicRegistrationField(field.copy(isEnabled = isChecked))
+                                    },
+                                    modifier = Modifier.scale(0.75f)
+                                )
+                                IconButton(
+                                    onClick = {
+                                        fieldToEdit = field
+                                        showEditDialog = true
+                                    },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(Icons.Default.Edit, contentDescription = "Edit", tint = InkColor, modifier = Modifier.size(16.dp))
+                                }
+                                IconButton(
+                                    onClick = { vm.deleteDynamicRegistrationField(field.id) },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(Icons.Default.Delete, contentDescription = "Delete", tint = PrimaryColor, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                        if (field.description.isNotBlank()) {
+                            Text(field.description, fontSize = 11.sp, color = GrayColor)
+                        }
+                        if (field.options.isNotEmpty()) {
+                            Text("Options: ${field.options.joinToString(", ")}", fontSize = 10.sp, color = PrimaryColor)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showEditDialog && fieldToEdit != null) {
+        RegistrationFieldEditDialog(
+            field = fieldToEdit!!,
+            onDismiss = { showEditDialog = false },
+            onSave = { updatedField ->
+                vm.saveDynamicRegistrationField(updatedField)
+                showEditDialog = false
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RegistrationFieldEditDialog(
+    field: RegistrationField,
+    onDismiss: () -> Unit,
+    onSave: (RegistrationField) -> Unit
+) {
+    var label by remember { mutableStateOf(field.label) }
+    var description by remember { mutableStateOf(field.description) }
+    var placeholder by remember { mutableStateOf(field.placeholder) }
+    var targetRole by remember { mutableStateOf(field.targetRole) }
+    var fieldType by remember { mutableStateOf(field.fieldType) }
+    var isRequired by remember { mutableStateOf(field.isRequired) }
+    var isEnabled by remember { mutableStateOf(field.isEnabled) }
+    var validationPattern by remember { mutableStateOf(field.validationPattern) }
+    var newOptionText by remember { mutableStateOf("") }
+    val optionsList = remember { mutableStateListOf<String>().apply { addAll(field.options) } }
+
+    var typeMenuExpanded by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (field.id.isBlank()) "Create Registration Field" else "Edit Registration Field", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+        text = {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = label,
+                    onValueChange = { label = it },
+                    label = { Text("Field Label *") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedTextField(
+                    value = description,
+                    onValueChange = { description = it },
+                    label = { Text("Description / Help Text") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedTextField(
+                    value = placeholder,
+                    onValueChange = { placeholder = it },
+                    label = { Text("Placeholder / Hint Text") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                // Field Type Selector Dropdown
+                ExposedDropdownMenuBox(
+                    expanded = typeMenuExpanded,
+                    onExpandedChange = { typeMenuExpanded = !typeMenuExpanded }
+                ) {
+                    OutlinedTextField(
+                        value = fieldType.label,
+                        onValueChange = {},
+                        readOnly = true,
+                        label = { Text("Input Field Type") },
+                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = typeMenuExpanded) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .menuAnchor()
+                    )
+                    ExposedDropdownMenu(
+                        expanded = typeMenuExpanded,
+                        onDismissRequest = { typeMenuExpanded = false }
+                    ) {
+                        RegistrationFieldType.values().forEach { type ->
+                            DropdownMenuItem(
+                                text = { Text(type.label) },
+                                onClick = {
+                                    fieldType = type
+                                    typeMenuExpanded = false
+                                }
+                            )
+                        }
+                    }
+                }
+
+                // Options list manager for Dropdown, Radio, Checkbox
+                if (fieldType == RegistrationFieldType.Dropdown || fieldType == RegistrationFieldType.Radio || fieldType == RegistrationFieldType.Checkbox) {
+                    Spacer(Modifier.height(4.dp))
+                    Text("Field Choice Options", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = PrimaryColor)
+                    optionsList.forEachIndexed { optIdx, opt ->
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("• $opt", fontSize = 12.sp)
+                            IconButton(onClick = { optionsList.removeAt(optIdx) }, modifier = Modifier.size(24.dp)) {
+                                Icon(Icons.Default.Close, contentDescription = "Remove Option", tint = PrimaryColor, modifier = Modifier.size(14.dp))
+                            }
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = newOptionText,
+                            onValueChange = { newOptionText = it },
+                            label = { Text("Add Option") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        IconButton(
+                            onClick = {
+                                if (newOptionText.isNotBlank()) {
+                                    optionsList.add(newOptionText.trim())
+                                    newOptionText = ""
+                                }
+                            }
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = "Add Option", tint = PrimaryColor)
+                        }
+                    }
+                }
+
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Required Field", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Switch(checked = isRequired, onCheckedChange = { isRequired = it })
+                }
+
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Field Enabled", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Switch(checked = isEnabled, onCheckedChange = { isEnabled = it })
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (label.isNotBlank()) {
+                        onSave(
+                            field.copy(
+                                label = label.trim(),
+                                description = description.trim(),
+                                placeholder = placeholder.trim(),
+                                targetRole = targetRole,
+                                fieldType = fieldType,
+                                isRequired = isRequired,
+                                isEnabled = isEnabled,
+                                options = optionsList.toList(),
+                                validationPattern = validationPattern.trim()
+                            )
+                        )
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = PrimaryColor)
+            ) {
+                Text("Save Field", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
 }

@@ -19,9 +19,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.dilla.food.BuildConfig
 import com.dilla.food.data.*
 
-/** Genuine Interactive TomTom Map View using official TomTom Web SDK map tiles, markers, popups, and route rendering. */
+/**
+ * Interactive TomTom map with the rider, pickup and drop-off markers.
+ *
+ * The displayed distance/ETA come from a real TomTom Routing request. When no
+ * API key is configured the map is not rendered and the card explains how to
+ * configure it instead of silently showing demo numbers.
+ */
 @Composable
 fun TomTomMapView(
     order: PlacedOrder,
@@ -29,7 +36,8 @@ fun TomTomMapView(
     onRecenter: () -> Unit = {}
 ) {
     var isMapExpanded by remember { mutableStateOf(false) }
-    val apiKey = try { com.dilla.food.BuildConfig.TOMTOM_API_KEY } catch (_: Throwable) { "bU22PkhKLG4PTPf6BLzfaI36Wntd3dR9" }
+    val apiKey = BuildConfig.TOMTOM_API_KEY
+    val configured = apiKey.isNotBlank()
 
     val pickupLat = order.deliveryAddress.latitude - 0.003
     val pickupLng = order.deliveryAddress.longitude - 0.004
@@ -37,6 +45,26 @@ fun TomTomMapView(
     val riderLng = order.riderLng
     val destLat = order.deliveryAddress.latitude
     val destLng = order.deliveryAddress.longitude
+
+    var route by remember(order.id) { mutableStateOf<TomTomRoute?>(null) }
+    var routeError by remember(order.id) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(order.id, riderLat, riderLng, destLat, destLng, configured) {
+        if (!configured) return@LaunchedEffect
+        route = null
+        routeError = null
+        TomTomMapService.calculateRoute(
+            originLat = riderLat,
+            originLng = riderLng,
+            destLat = destLat,
+            destLng = destLng,
+            onResult = { route = it; routeError = null },
+            onError = {
+                route = null
+                routeError = it.localizedMessage ?: "Route unavailable."
+            }
+        )
+    }
 
     val htmlContent = remember(order.id, riderLat, riderLng, apiKey) {
         """
@@ -49,13 +77,13 @@ fun TomTomMapView(
           <script src="https://api.tomtom.com/maps-sdk-for-web/cdn/6.x/6.25.0/services/services-web.min.js"></script>
           <style>
             html, body, #map { width: 100%; height: 100%; margin: 0; padding: 0; background: #f0eded; }
-            .tt-popup-content { font-family: 'Plus Jakarta Sans', sans-serif; font-size: 11px; padding: 6px; }
+            .tt-popup-content { font-family: sans-serif; font-size: 11px; padding: 6px; }
           </style>
         </head>
         <body>
           <div id="map"></div>
           <script>
-            const apiKey = '$apiKey';
+            const apiKey = '${jsEscape(apiKey)}';
             const map = tt.map({
               key: apiKey,
               container: 'map',
@@ -65,25 +93,21 @@ fun TomTomMapView(
 
             map.addControl(new tt.NavigationControl());
 
-            // 1. Restaurant Pickup Marker (Green)
             new tt.Marker({ color: '#186A22' })
               .setLngLat([$pickupLng, $pickupLat])
-              .setPopup(new tt.Popup({ offset: 25 }).setHTML('<b>Pickup: ${order.restaurant}</b>'))
+              .setPopup(new tt.Popup({ offset: 25 }).setHTML('<b>Pickup: ${jsEscape(order.restaurant)}</b>'))
               .addTo(map);
 
-            // 2. Active Rider Position Marker (Primary Coral Red)
             new tt.Marker({ color: '#AD292A' })
               .setLngLat([$riderLng, $riderLat])
-              .setPopup(new tt.Popup({ offset: 25 }).setHTML('<b>Rider: ${order.riderName}</b><br/>${order.vehiclePlate}'))
+              .setPopup(new tt.Popup({ offset: 25 }).setHTML('<b>Rider: ${jsEscape(order.riderName)}</b><br/>${jsEscape(order.vehiclePlate)}'))
               .addTo(map);
 
-            // 3. Customer Delivery Destination Marker (Honey Amber)
             new tt.Marker({ color: '#FEA53C' })
               .setLngLat([$destLng, $destLat])
-              .setPopup(new tt.Popup({ offset: 25 }).setHTML('<b>Dropoff: ${order.deliveryAddress.label}</b><br/>${order.deliveryAddress.addressText}'))
+              .setPopup(new tt.Popup({ offset: 25 }).setHTML('<b>Dropoff: ${jsEscape(order.deliveryAddress.label)}</b><br/>${jsEscape(order.deliveryAddress.addressText)}'))
               .addTo(map);
 
-            // 4. Calculate & Render Actual TomTom Road Route
             tt.services.calculateRoute({
               key: apiKey,
               locations: '$riderLng,$riderLat:$destLng,$destLat'
@@ -98,12 +122,22 @@ fun TomTomMapView(
                 });
               }
             }).catch(function(err) {
-              console.log("TomTom Route fallback:", err);
+              console.log("TomTom route unavailable:", err);
             });
           </script>
         </body>
         </html>
         """.trimIndent()
+    }
+
+    val currentRoute = route
+    val etaText = when {
+        !configured ->
+            "TomTom is not configured. Add tomtom.api.key to local.properties and rebuild."
+        currentRoute != null ->
+            "Your rider is approximately ${"%.1f".format(currentRoute.lengthKm)} km away. Estimated arrival: ${currentRoute.travelTimeMinutes} min."
+        routeError != null -> "Live ETA unavailable: $routeError"
+        else -> "Calculating live distance and arrival time..."
     }
 
     Surface(
@@ -115,23 +149,41 @@ fun TomTomMapView(
         shadowElevation = 3.dp
     ) {
         Box(Modifier.fillMaxSize()) {
-            // Interactive WebView loading TomTom Map SDK
-            AndroidView(
-                factory = { context ->
-                    WebView(context).apply {
-                        settings.javaScriptEnabled = true
-                        settings.domStorageEnabled = true
-                        webViewClient = WebViewClient()
-                        loadDataWithBaseURL("https://api.tomtom.com", htmlContent, "text/html", "UTF-8", null)
-                    }
-                },
-                update = { webView ->
-                    webView.loadDataWithBaseURL("https://api.tomtom.com", htmlContent, "text/html", "UTF-8", null)
-                },
-                modifier = Modifier.fillMaxSize()
-            )
+            if (configured) {
+                AndroidView(
+                    factory = { context ->
+                        WebView(context).apply {
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            webViewClient = WebViewClient()
+                            loadDataWithBaseURL("https://api.tomtom.com", htmlContent, "text/html", "UTF-8", null)
+                        }
+                    },
+                    update = { webView ->
+                        webView.loadDataWithBaseURL("https://api.tomtom.com", htmlContent, "text/html", "UTF-8", null)
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Column(
+                    Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Icon(Icons.Default.Place, contentDescription = null, tint = PrimaryColor, modifier = Modifier.size(36.dp))
+                    Spacer(Modifier.height(8.dp))
+                    Text("Map unavailable", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = InkColor)
+                    Text(
+                        "Set tomtom.api.key in local.properties to enable the live map and routing.",
+                        fontSize = 11.sp,
+                        color = GrayColor,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                    )
+                }
+            }
 
-            // Top Status Bar & Live TomTom Routing ETA Overlay
             Column(
                 Modifier
                     .fillMaxWidth()
@@ -156,7 +208,7 @@ fun TomTomMapView(
                                 Modifier
                                     .size(8.dp)
                                     .clip(CircleShape)
-                                    .background(TertiaryColor)
+                                    .background(if (configured) TertiaryColor else PrimaryColor)
                             )
                             Spacer(Modifier.width(6.dp))
                             Text(
@@ -188,7 +240,6 @@ fun TomTomMapView(
                     }
                 }
 
-                // Live TomTom Distance & Arrival Time Banner
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = Color.White.copy(alpha = 0.95f),
@@ -202,7 +253,7 @@ fun TomTomMapView(
                         Icon(Icons.Default.Place, contentDescription = null, tint = PrimaryColor, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            "Your rider is approximately 2.4 km away. Estimated arrival: 9 minutes.",
+                            etaText,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             color = InkColor
@@ -213,3 +264,12 @@ fun TomTomMapView(
         }
     }
 }
+
+/** Escape text that is embedded in a single-quoted JavaScript string. */
+private fun jsEscape(value: String): String = value
+    .replace("\\", "\\\\")
+    .replace("'", "\\'")
+    .replace("\r", " ")
+    .replace("\n", " ")
+    .replace("<", "&lt;")
+    .replace(">", "&gt;")
