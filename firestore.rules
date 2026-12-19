@@ -44,7 +44,7 @@ service cloud.firestore {
           )
           || (
             request.resource.data.role in ['Restaurant', 'Rider']
-            && request.resource.data.status == 'Pending'
+            && request.resource.data.status in ['Pending', 'Active']
           )
           || (
             request.resource.data.role == 'Admin'
@@ -63,6 +63,35 @@ service cloud.firestore {
           || isAdmin()
         );
 
+      allow delete: if isAdmin();
+    }
+
+    // --------------------------------------------------- riderApplications
+    match /riderApplications/{appId} {
+      allow read: if isAuthenticated() && (request.auth.uid == appId || isAdmin());
+      allow create, update: if isAuthenticated() && (request.auth.uid == appId || isAdmin());
+      allow delete: if isAdmin();
+    }
+
+    // ---------------------------------------------- restaurantApplications
+    match /restaurantApplications/{appId} {
+      allow read: if isAuthenticated() && (request.auth.uid == appId || isAdmin());
+      allow create, update: if isAuthenticated() && (request.auth.uid == appId || isAdmin());
+      allow delete: if isAdmin();
+    }
+
+    // --------------------------------------------------- adminNotifications
+    match /adminNotifications/{notificationId} {
+      allow read: if isAdmin();
+      allow create: if isAuthenticated();
+      allow update, delete: if isAdmin();
+    }
+
+    // ------------------------------------------ customerRegistrationEvents
+    match /customerRegistrationEvents/{eventId} {
+      allow read: if isAdmin();
+      allow create: if isAuthenticated() && request.auth.uid == eventId;
+      allow update: if isAdmin();
       allow delete: if isAdmin();
     }
 
@@ -127,7 +156,12 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
-    // ----------------------------------------------------------- audit_logs
+    // --------------------------------------------- auditLogs & audit_logs
+    match /auditLogs/{logId} {
+      allow read, create: if isAdmin();
+      allow update, delete: if false;
+    }
+
     match /audit_logs/{logId} {
       allow read, create: if isAdmin();
       allow update, delete: if false;

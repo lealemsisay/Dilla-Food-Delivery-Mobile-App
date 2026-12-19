@@ -1,5 +1,6 @@
 package com.dilla.food.ui
 
+import android.net.Uri
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -17,12 +18,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import com.dilla.food.BuildConfig
 import com.dilla.food.data.*
+import java.util.Locale
 
 @Composable
 fun AdminMainShell(
@@ -33,9 +36,10 @@ fun AdminMainShell(
     onSignOut: () -> Unit
 ) {
     var selectedTab by remember { mutableStateOf(0) }
+    val customerTabLabel = if (vm.newCustomerCount > 0) "Customers (+${vm.newCustomerCount})" else "Customers"
     val tabs = listOf(
         "Dashboard" to Icons.Default.Home,
-        "Customers" to Icons.Default.Person,
+        customerTabLabel to Icons.Default.Person,
         "Restaurants" to Icons.Default.ShoppingCart,
         "Riders" to Icons.Default.Place,
         "Orders" to Icons.Default.List,
@@ -227,6 +231,11 @@ private fun AdminDashboardView(vm: AppVm) {
 private fun AdminCustomersView(vm: AppVm) {
     var query by remember { mutableStateOf("") }
     val filtered = vm.customers.filter { it.name.contains(query, ignoreCase = true) || it.phone.contains(query) }
+    var editCustomer by remember { mutableStateOf<CustomerUser?>(null) }
+
+    LaunchedEffect(Unit) {
+        vm.acknowledgeNewCustomers()
+    }
 
     Column(
         Modifier
@@ -234,7 +243,16 @@ private fun AdminCustomersView(vm: AppVm) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Text("Registered Customers (${vm.customers.size})", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = InkColor)
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Registered Customers (${vm.customers.size})", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = InkColor)
+            if (vm.newCustomerCount > 0) {
+                StatusChip("+${vm.newCustomerCount} New Unread", PrimaryColor)
+            }
+        }
         SearchBarWithFilters(query = query, onQueryChange = { query = it }, placeholder = "Search customer by name or phone...")
 
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -251,13 +269,37 @@ private fun AdminCustomersView(vm: AppVm) {
                             Text("Registered: ${c.registeredDate} · Orders: ${c.totalOrders}", fontSize = 11.sp, color = GrayColor)
                             Text("Address: ${c.defaultAddress}", fontSize = 11.sp, color = InkColor, fontWeight = FontWeight.SemiBold)
                         }
-                        OutlineButton(if (c.isActive) "Suspend" else "Activate") {
-                            vm.toggleCustomerActive(c.id)
+                        Column(horizontalAlignment = Alignment.End) {
+                            OutlineButton(if (c.isActive) "Suspend" else "Activate") {
+                                vm.toggleCustomerActive(c.id)
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            TextButton(onClick = { editCustomer = c }) {
+                                Text("Edit Profile", fontSize = 11.sp, color = PrimaryColor, fontWeight = FontWeight.Bold)
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    if (editCustomer != null) {
+        val fields = mapOf(
+            "Full Name" to editCustomer!!.name,
+            "Phone Number" to editCustomer!!.phone,
+            "Address" to editCustomer!!.defaultAddress
+        )
+        AdminProfileEditModal(
+            uid = editCustomer!!.id,
+            role = Role.Customer,
+            currentFields = fields,
+            onSave = { fieldChanged, oldValue, newValue, reason, updates ->
+                vm.updateProfileByAdmin(editCustomer!!.id, Role.Customer, updates, fieldChanged, oldValue, newValue, reason)
+                editCustomer = null
+            },
+            onDismiss = { editCustomer = null }
+        )
     }
 }
 
@@ -289,8 +331,24 @@ private fun PendingFirebaseAccounts(vm: AppVm, roleFilter: String) {
 /* ---------- 3. Restaurant Management View ---------- */
 @Composable
 private fun AdminRestaurantsView(vm: AppVm) {
-    var selectedReasonDialogAppId by remember { mutableStateOf<String?>(null) }
+    var filterStatus by remember { mutableStateOf("All") }
+    val filters = listOf("All", "Pending", "Approved", "Rejected", "CorrectionRequested", "Suspended")
+
+    var rejectAppId by remember { mutableStateOf<String?>(null) }
     var rejectionReasonInput by remember { mutableStateOf("") }
+
+    var correctionAppId by remember { mutableStateOf<String?>(null) }
+    var correctionMsgInput by remember { mutableStateOf("") }
+
+    var suspendAppId by remember { mutableStateOf<String?>(null) }
+    var suspendReasonInput by remember { mutableStateOf("") }
+
+    var activeDocReviewApp by remember { mutableStateOf<RestaurantApplication?>(null) }
+    var activeEditApp by remember { mutableStateOf<RestaurantApplication?>(null) }
+
+    val filteredApps = vm.restaurantApplications.filter { app ->
+        filterStatus == "All" || app.status.equals(filterStatus, ignoreCase = true)
+    }
 
     Column(
         Modifier
@@ -300,87 +358,221 @@ private fun AdminRestaurantsView(vm: AppVm) {
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         PendingFirebaseAccounts(vm, "Restaurant")
-        Text("Pending Restaurant Registrations", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = InkColor)
 
-        val pendingApps = vm.restaurantApplications.filter { it.status == "Pending" }
-        if (pendingApps.isEmpty()) {
-            SoftCard { Text("No pending restaurant applications.", fontSize = 12.sp, color = GrayColor) }
-        } else {
-            pendingApps.forEach { app ->
-                SoftCard {
-                    Text(app.name, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = InkColor)
-                    Text("Owner: ${app.ownerName} · Phone: ${app.phone}", fontSize = 12.sp, color = GrayColor)
-                    Text("Cuisine: ${app.cuisine} · Address: ${app.address}", fontSize = 12.sp, color = GrayColor)
-                    Text("Submitted Trade License: ${app.docUrl}", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = PrimaryColor)
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Restaurant Applications (${vm.restaurantApplications.size})", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = InkColor)
+        }
 
-                    if (app.customFieldsData.isNotEmpty()) {
-                        Spacer(Modifier.height(4.dp))
-                        app.customFieldsData.forEach { (k, v) ->
-                            Text("$k: $v", fontSize = 11.sp, color = InkColor, fontWeight = FontWeight.SemiBold)
-                        }
-                    }
-
-                    Spacer(Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        PrimaryButton("Approve Vendor", Modifier.weight(1f)) {
-                            vm.approveRestaurantApplication(app.id)
-                        }
-                        OutlineButton("Reject Vendor", Modifier.weight(1f)) {
-                            selectedReasonDialogAppId = app.id
-                        }
-                    }
-                }
+        // Status Filter Strip
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(filters) { f ->
+                Pill(f, filterStatus == f) { filterStatus = f }
             }
         }
 
-        Spacer(Modifier.height(8.dp))
-        Text("Approved Dilla Kitchens (${Demo.restaurants.size})", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = InkColor)
-        Demo.restaurants.forEach { r ->
-            SoftCard {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(r.emoji, fontSize = 28.sp)
-                    Spacer(Modifier.width(10.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(r.name, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = InkColor)
-                        Text("${r.cuisine} · ${r.address}", fontSize = 11.sp, color = GrayColor)
-                        Text("Rating: ★${r.rating} · Distance: ${r.distanceKm} km", fontSize = 11.sp, color = GrayColor)
+        if (filteredApps.isEmpty()) {
+            SoftCard { Text("No restaurant applications match '$filterStatus'.", fontSize = 12.sp, color = GrayColor) }
+        } else {
+            filteredApps.forEach { app ->
+                SoftCard {
+                    Column {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(app.name, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = InkColor)
+                                    Spacer(Modifier.width(6.dp))
+                                    StatusChip(
+                                        app.status,
+                                        when (app.status) {
+                                            "Approved" -> TertiaryColor
+                                            "Pending" -> SecondaryColor
+                                            "CorrectionRequested" -> SecondaryColor
+                                            else -> PrimaryColor
+                                        }
+                                    )
+                                }
+                                Text("Owner: ${app.ownerName} · Phone: ${app.phone} · Email: ${app.email.ifBlank { "-" }}", fontSize = 11.sp, color = GrayColor)
+                                Text("Cuisine: ${app.cuisine} · Address: ${app.address}", fontSize = 11.sp, color = GrayColor)
+                                Text("Service Area: ${app.campusServiceArea} · Hours: ${app.operatingHours}", fontSize = 11.sp, color = GrayColor)
+                                Text("Licence File: ${if (app.docUrl.isNotBlank()) app.docUrl else "No Document Attached"}", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = PrimaryColor)
+                            }
+                        }
+
+                        if (app.customFieldsData.isNotEmpty()) {
+                            Spacer(Modifier.height(4.dp))
+                            app.customFieldsData.forEach { (k, v) ->
+                                Text("$k: $v", fontSize = 11.sp, color = InkColor, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (app.docUrl.isNotBlank()) {
+                                Button(
+                                    onClick = { activeDocReviewApp = app },
+                                    colors = ButtonDefaults.buttonColors(containerColor = PrimaryColor),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Icon(Icons.Default.Info, contentDescription = null, modifier = Modifier.size(14.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Review Licence", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+
+                            OutlineButton("Edit Profile") { activeEditApp = app }
+
+                            if (app.status != "Approved") {
+                                PrimaryButton("Approve", onClick = { vm.approveRestaurantApplication(app.id) })
+                            }
+                            if (app.status != "Rejected") {
+                                OutlineButton("Reject") { rejectAppId = app.id }
+                            }
+                            if (app.status != "CorrectionRequested") {
+                                OutlineButton("Request Correction") { correctionAppId = app.id }
+                            }
+                            if (app.status == "Approved") {
+                                OutlineButton("Suspend") { suspendAppId = app.id }
+                            }
+                        }
                     }
-                    StatusChip(if (r.open) "Open" else "Closed", if (r.open) TertiaryColor else GrayColor)
                 }
             }
         }
     }
 
-    if (selectedReasonDialogAppId != null) {
+    // Document Review Dialog
+    if (activeDocReviewApp != null) {
+        val app = activeDocReviewApp!!
+        val lic = app.licenseDetails
+        DocumentViewerModal(
+            documentName = lic?.fileName?.ifEmpty { app.docUrl } ?: app.docUrl,
+            documentUrl = lic?.downloadUrl?.ifEmpty { app.docUrl } ?: app.docUrl,
+            contentType = lic?.contentType?.ifEmpty { "application/pdf" } ?: "application/pdf",
+            fileSize = lic?.fileSizeBytes ?: 0L,
+            uploadDate = app.submittedAt,
+            applicantName = app.ownerName,
+            applicantRole = "Restaurant Owner (${app.name})",
+            applicantDetails = mapOf(
+                "Restaurant Name" to app.name,
+                "Phone Number" to app.phone,
+                "Cuisine" to app.cuisine,
+                "Location" to app.address,
+                "Trade Licence No" to app.businessLicenceNumber
+            ),
+            onDismiss = { activeDocReviewApp = null }
+        )
+    }
+
+    // Admin Profile Edit Modal
+    if (activeEditApp != null) {
+        val app = activeEditApp!!
+        val fields = mapOf(
+            "Restaurant Name" to app.name,
+            "Owner Name" to app.ownerName,
+            "Phone Number" to app.phone,
+            "Address" to app.address
+        )
+        AdminProfileEditModal(
+            uid = app.id,
+            role = Role.Restaurant,
+            currentFields = fields,
+            onSave = { fieldChanged, oldValue, newValue, reason, updates ->
+                vm.updateProfileByAdmin(app.id, Role.Restaurant, updates, fieldChanged, oldValue, newValue, reason)
+                activeEditApp = null
+            },
+            onDismiss = { activeEditApp = null }
+        )
+    }
+
+    // Dialogs for Rejection, Correction, Suspension
+    if (rejectAppId != null) {
         AlertDialog(
-            onDismissRequest = { selectedReasonDialogAppId = null },
-            title = { Text("Reject Restaurant Registration", fontWeight = FontWeight.Bold) },
+            onDismissRequest = { rejectAppId = null },
+            title = { Text("Reject Restaurant Application", fontWeight = FontWeight.Bold) },
             text = {
                 OutlinedTextField(
                     value = rejectionReasonInput,
                     onValueChange = { rejectionReasonInput = it },
-                    label = { Text("Rejection Reason") },
-                    placeholder = { Text("e.g. Incomplete health permit or food license") },
+                    label = { Text("Rejection Reason *") },
+                    placeholder = { Text("e.g. Expired Gedeo zone trade license") },
                     modifier = Modifier.fillMaxWidth()
                 )
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        selectedReasonDialogAppId?.let { id ->
-                            vm.rejectRestaurantApplication(id, rejectionReasonInput)
+                        if (rejectionReasonInput.isNotBlank()) {
+                            rejectAppId?.let { id -> vm.rejectRestaurantApplication(id, rejectionReasonInput) }
+                            rejectAppId = null
+                            rejectionReasonInput = ""
                         }
-                        selectedReasonDialogAppId = null
-                        rejectionReasonInput = ""
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = PrimaryColor)
-                ) {
-                    Text("Confirm Rejection", fontWeight = FontWeight.Bold)
-                }
+                ) { Text("Confirm Rejection", fontWeight = FontWeight.Bold) }
             },
-            dismissButton = {
-                TextButton(onClick = { selectedReasonDialogAppId = null }) { Text("Cancel", color = GrayColor) }
-            }
+            dismissButton = { TextButton(onClick = { rejectAppId = null }) { Text("Cancel") } }
+        )
+    }
+
+    if (correctionAppId != null) {
+        AlertDialog(
+            onDismissRequest = { correctionAppId = null },
+            title = { Text("Request Application Correction", fontWeight = FontWeight.Bold) },
+            text = {
+                OutlinedTextField(
+                    value = correctionMsgInput,
+                    onValueChange = { correctionMsgInput = it },
+                    label = { Text("Correction Request Details *") },
+                    placeholder = { Text("e.g. Please re-upload clearer copy of trade license") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (correctionMsgInput.isNotBlank()) {
+                            correctionAppId?.let { id -> vm.requestRestaurantCorrection(id, correctionMsgInput) }
+                            correctionAppId = null
+                            correctionMsgInput = ""
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = PrimaryColor)
+                ) { Text("Send Correction Request", fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = { TextButton(onClick = { correctionAppId = null }) { Text("Cancel") } }
+        )
+    }
+
+    if (suspendAppId != null) {
+        AlertDialog(
+            onDismissRequest = { suspendAppId = null },
+            title = { Text("Suspend Restaurant Account", fontWeight = FontWeight.Bold) },
+            text = {
+                OutlinedTextField(
+                    value = suspendReasonInput,
+                    onValueChange = { suspendReasonInput = it },
+                    label = { Text("Suspension Reason *") },
+                    placeholder = { Text("e.g. Non-compliance with health standards") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (suspendReasonInput.isNotBlank()) {
+                            suspendAppId?.let { id -> vm.suspendRestaurantAccount(id, suspendReasonInput) }
+                            suspendAppId = null
+                            suspendReasonInput = ""
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = PrimaryColor)
+                ) { Text("Suspend Account", fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = { TextButton(onClick = { suspendAppId = null }) { Text("Cancel") } }
         )
     }
 }
@@ -388,8 +580,21 @@ private fun AdminRestaurantsView(vm: AppVm) {
 /* ---------- 4. Rider Management View ---------- */
 @Composable
 private fun AdminRidersView(vm: AppVm) {
+    var filterStatus by remember { mutableStateOf("All") }
+    val filters = listOf("All", "Pending", "Approved", "Rejected", "CorrectionRequested")
+
     var rejectRiderId by remember { mutableStateOf<String?>(null) }
     var reasonText by remember { mutableStateOf("") }
+
+    var correctionRiderId by remember { mutableStateOf<String?>(null) }
+    var correctionMsgText by remember { mutableStateOf("") }
+
+    var activeDocReviewRider by remember { mutableStateOf<RiderApplication?>(null) }
+    var activeEditRider by remember { mutableStateOf<RiderApplication?>(null) }
+
+    val filteredRiders = vm.riderApplications.filter { r ->
+        filterStatus == "All" || r.status.equals(filterStatus, ignoreCase = true)
+    }
 
     Column(
         Modifier
@@ -399,48 +604,115 @@ private fun AdminRidersView(vm: AppVm) {
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         PendingFirebaseAccounts(vm, "Rider")
-        Text("Pending Rider Registrations", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = InkColor)
+        Text("Rider Courier Applications (${vm.riderApplications.size})", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = InkColor)
 
-        val pendingRiders = vm.riderApplications.filter { it.status == "Pending" }
-        if (pendingRiders.isEmpty()) {
-            SoftCard { Text("No pending rider applications.", fontSize = 12.sp, color = GrayColor) }
+        // Status Filters
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(filters) { f ->
+                Pill(f, filterStatus == f) { filterStatus = f }
+            }
+        }
+
+        if (filteredRiders.isEmpty()) {
+            SoftCard { Text("No rider applications match '$filterStatus'.", fontSize = 12.sp, color = GrayColor) }
         } else {
-            pendingRiders.forEach { r ->
+            filteredRiders.forEach { r ->
                 SoftCard {
-                    Text(r.name, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = InkColor)
-                    Text("Phone: ${r.phone} · Vehicle: ${r.vehicleType} (${r.plateNumber})", fontSize = 12.sp, color = GrayColor)
-                    Text("Submitted: ${r.submittedAt} · Driving License: ${r.licenseDocUrl}", fontSize = 11.sp, color = PrimaryColor)
-                    Spacer(Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        PrimaryButton("Approve Rider", Modifier.weight(1f)) {
-                            vm.approveRiderApplication(r.id)
+                    Column {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(r.name, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = InkColor)
+                                    Spacer(Modifier.width(6.dp))
+                                    StatusChip(
+                                        r.status,
+                                        when (r.status) {
+                                            "Approved" -> TertiaryColor
+                                            "Pending" -> SecondaryColor
+                                            "CorrectionRequested" -> SecondaryColor
+                                            else -> PrimaryColor
+                                        }
+                                    )
+                                }
+                                Text("Phone: ${r.phone} · DOB: ${r.dob} · Address: ${r.address}", fontSize = 11.sp, color = GrayColor)
+                                Text("Vehicle: ${r.vehicleType} (Plate: ${r.plateNumber})", fontSize = 11.sp, color = GrayColor)
+                                Text("Licence No: ${r.licenceNumber} (${r.licenceCategory}) · Exp: ${r.licenceExpiry}", fontSize = 11.sp, color = GrayColor)
+                                Text("Licence Document: ${if (r.licenseDocUrl.isNotBlank()) r.licenseDocUrl else "No Document Attached"}", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = PrimaryColor)
+                            }
                         }
-                        OutlineButton("Reject Rider", Modifier.weight(1f)) {
-                            rejectRiderId = r.id
-                        }
-                    }
-                }
-            }
-        }
 
-        Spacer(Modifier.height(8.dp))
-        Text("Approved Active Riders (${vm.riderApplications.count { it.status == "Approved" }})", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = InkColor)
-        vm.riderApplications.filter { it.status == "Approved" }.forEach { r ->
-            SoftCard {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Place, contentDescription = null, tint = PrimaryColor, modifier = Modifier.size(24.dp))
-                    Spacer(Modifier.width(10.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(r.name, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = InkColor)
-                        Text("Plate: ${r.plateNumber} · Deliveries: ${r.completedDeliveries}", fontSize = 11.sp, color = GrayColor)
-                        Text("Earnings: ${etb(r.totalEarningsEtb)}", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = TertiaryColor)
-                    }
-                    OutlineButton(if (r.isOnline) "Online" else "Offline") {
-                        vm.toggleRiderActive(r.id)
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (r.licenseDocUrl.isNotBlank()) {
+                                Button(
+                                    onClick = { activeDocReviewRider = r },
+                                    colors = ButtonDefaults.buttonColors(containerColor = PrimaryColor),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Icon(Icons.Default.Info, contentDescription = null, modifier = Modifier.size(14.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Review Licence", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+
+                            OutlineButton("Edit Profile") { activeEditRider = r }
+
+                            if (r.status != "Approved") {
+                                PrimaryButton("Approve", onClick = { vm.approveRiderApplication(r.id) })
+                            }
+                            if (r.status != "Rejected") {
+                                OutlineButton("Reject") { rejectRiderId = r.id }
+                            }
+                            if (r.status != "CorrectionRequested") {
+                                OutlineButton("Request Correction") { correctionRiderId = r.id }
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+
+    if (activeDocReviewRider != null) {
+        val r = activeDocReviewRider!!
+        val lic = r.licenseDetails
+        DocumentViewerModal(
+            documentName = lic?.fileName?.ifEmpty { r.licenseDocUrl } ?: r.licenseDocUrl,
+            documentUrl = lic?.downloadUrl?.ifEmpty { r.licenseDocUrl } ?: r.licenseDocUrl,
+            contentType = lic?.contentType?.ifEmpty { "application/pdf" } ?: "application/pdf",
+            fileSize = lic?.fileSizeBytes ?: 0L,
+            uploadDate = r.submittedAt,
+            applicantName = r.name,
+            applicantRole = "Rider Partner (${r.plateNumber})",
+            applicantDetails = mapOf(
+                "Rider Name" to r.name,
+                "Phone Number" to r.phone,
+                "Vehicle" to "${r.vehicleType} (${r.plateNumber})",
+                "Licence Number" to r.licenceNumber,
+                "Licence Expiry" to r.licenceExpiry
+            ),
+            onDismiss = { activeDocReviewRider = null }
+        )
+    }
+
+    if (activeEditRider != null) {
+        val r = activeEditRider!!
+        val fields = mapOf(
+            "Full Name" to r.name,
+            "Phone Number" to r.phone,
+            "Licence Number" to r.licenceNumber,
+            "Plate Number" to r.plateNumber
+        )
+        AdminProfileEditModal(
+            uid = r.id,
+            role = Role.Rider,
+            currentFields = fields,
+            onSave = { fieldChanged, oldValue, newValue, reason, updates ->
+                vm.updateProfileByAdmin(r.id, Role.Rider, updates, fieldChanged, oldValue, newValue, reason)
+                activeEditRider = null
+            },
+            onDismiss = { activeEditRider = null }
+        )
     }
 
     if (rejectRiderId != null) {
@@ -451,24 +723,53 @@ private fun AdminRidersView(vm: AppVm) {
                 OutlinedTextField(
                     value = reasonText,
                     onValueChange = { reasonText = it },
-                    label = { Text("Rejection Reason") },
-                    placeholder = { Text("e.g. Invalid driver's license") },
+                    label = { Text("Rejection Reason *") },
+                    placeholder = { Text("e.g. Expired driving license") },
                     modifier = Modifier.fillMaxWidth()
                 )
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        rejectRiderId?.let { id -> vm.rejectRiderApplication(id, reasonText) }
-                        rejectRiderId = null
-                        reasonText = ""
+                        if (reasonText.isNotBlank()) {
+                            rejectRiderId?.let { id -> vm.rejectRiderApplication(id, reasonText) }
+                            rejectRiderId = null
+                            reasonText = ""
+                        }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = PrimaryColor)
-                ) {
-                    Text("Confirm Rejection", fontWeight = FontWeight.Bold)
-                }
+                ) { Text("Confirm Rejection", fontWeight = FontWeight.Bold) }
             },
-            dismissButton = { TextButton(onClick = { rejectRiderId = null }) { Text("Cancel", color = GrayColor) } }
+            dismissButton = { TextButton(onClick = { rejectRiderId = null }) { Text("Cancel") } }
+        )
+    }
+
+    if (correctionRiderId != null) {
+        AlertDialog(
+            onDismissRequest = { correctionRiderId = null },
+            title = { Text("Request Rider Correction", fontWeight = FontWeight.Bold) },
+            text = {
+                OutlinedTextField(
+                    value = correctionMsgText,
+                    onValueChange = { correctionMsgText = it },
+                    label = { Text("Correction Request Details *") },
+                    placeholder = { Text("e.g. Please upload clearer photo of driver's license") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (correctionMsgText.isNotBlank()) {
+                            correctionRiderId?.let { id -> vm.requestRiderCorrection(id, correctionMsgText) }
+                            correctionRiderId = null
+                            correctionMsgText = ""
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = PrimaryColor)
+                ) { Text("Send Correction Request", fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = { TextButton(onClick = { correctionRiderId = null }) { Text("Cancel") } }
         )
     }
 }
@@ -1253,3 +1554,245 @@ private fun RegistrationFieldEditDialog(
         }
     )
 }
+
+@Composable
+fun DocumentViewerModal(
+    documentName: String,
+    documentUrl: String,
+    contentType: String,
+    fileSize: Long,
+    uploadDate: String,
+    applicantName: String,
+    applicantRole: String,
+    applicantDetails: Map<String, String>,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    var zoomScale by remember { mutableStateOf(1f) }
+    val isImage = contentType.startsWith("image/", ignoreCase = true) ||
+            documentName.endsWith(".jpg", ignoreCase = true) ||
+            documentName.endsWith(".jpeg", ignoreCase = true) ||
+            documentName.endsWith(".png", ignoreCase = true)
+    val isPdf = contentType.contains("pdf", ignoreCase = true) || documentName.endsWith(".pdf", ignoreCase = true)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column {
+                Text("Verification Document Review", fontWeight = FontWeight.ExtraBold, fontSize = 16.sp, color = InkColor)
+                Text("Applicant: $applicantName ($applicantRole)", fontSize = 11.sp, color = PrimaryColor, fontWeight = FontWeight.Bold)
+            }
+        },
+        text = {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                // Document Info Box
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp),
+                    color = SurfaceContainer,
+                    border = BorderStroke(1.dp, OutlineVariant)
+                ) {
+                    Column(Modifier.padding(10.dp)) {
+                        Text("DOCUMENT METADATA", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = PrimaryColor)
+                        Text("Filename: $documentName", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = InkColor)
+                        Text("Type: ${if (isPdf) "PDF Document" else if (isImage) "Image ($contentType)" else contentType}", fontSize = 11.sp, color = GrayColor)
+                        val formattedSize = if (fileSize > 1024 * 1024) String.format(Locale.US, "%.2f MB", fileSize.toFloat() / (1024 * 1024)) else "${fileSize / 1024} KB"
+                        Text("File Size: $formattedSize · Uploaded: $uploadDate", fontSize = 11.sp, color = GrayColor)
+                    }
+                }
+
+                // Applicant Info Summary
+                if (applicantDetails.isNotEmpty()) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(8.dp),
+                        color = Color.White,
+                        shadowElevation = 1.dp
+                    ) {
+                        Column(Modifier.padding(10.dp)) {
+                            Text("APPLICANT PROFILE DETAILS", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = PrimaryColor)
+                            applicantDetails.forEach { (k, v) ->
+                                Text("$k: $v", fontSize = 11.sp, color = InkColor, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
+
+                // Document Content Viewer
+                if (isImage) {
+                    Text("IMAGE DOCUMENT PREVIEW (Scale: ${(zoomScale * 100).toInt()}%)", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = PrimaryColor)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Button(
+                            onClick = { zoomScale = (zoomScale + 0.5f).coerceAtMost(4f) },
+                            colors = ButtonDefaults.buttonColors(containerColor = PrimaryColor),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) { Text("+ Zoom In", fontSize = 10.sp) }
+                        Button(
+                            onClick = { zoomScale = (zoomScale - 0.5f).coerceAtLeast(1f) },
+                            colors = ButtonDefaults.buttonColors(containerColor = GrayColor),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) { Text("- Zoom Out", fontSize = 10.sp) }
+                        Button(
+                            onClick = { zoomScale = 1f },
+                            colors = ButtonDefaults.buttonColors(containerColor = GrayColor),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) { Text("Reset", fontSize = 10.sp) }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(240.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color.Black.copy(alpha = 0.05f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer(scaleX = zoomScale, scaleY = zoomScale)
+                        ) {
+                            Column(
+                                Modifier.fillMaxSize(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center
+                            ) {
+                                Icon(Icons.Default.Info, contentDescription = null, tint = PrimaryColor, modifier = Modifier.size(44.dp))
+                                Spacer(Modifier.height(6.dp))
+                                Text(documentName, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = InkColor)
+                                Text("Verified Licence Photo", fontSize = 10.sp, color = GrayColor)
+                            }
+                        }
+                    }
+                } else if (isPdf) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(8.dp),
+                        color = PrimaryColor.copy(alpha = 0.08f),
+                        border = BorderStroke(1.dp, PrimaryColor.copy(alpha = 0.3f))
+                    ) {
+                        Column(Modifier.padding(14.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(Icons.Default.Info, contentDescription = "PDF Document", tint = PrimaryColor, modifier = Modifier.size(40.dp))
+                            Spacer(Modifier.height(6.dp))
+                            Text("PDF Licence Document", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = InkColor)
+                            Text("Official Gedeo Zone License PDF File", fontSize = 11.sp, color = GrayColor)
+                        }
+                    }
+                }
+
+                // Open / Download External Document Intent Buttons
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            try {
+                                val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+                                    setDataAndType(Uri.parse(documentUrl), if (isPdf) "application/pdf" else "image/*")
+                                    addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                context.startActivity(intent)
+                            } catch (_: Exception) {}
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = PrimaryColor),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (isPdf) "Open PDF Document" else "View Full Image", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close Document Review", color = PrimaryColor, fontWeight = FontWeight.Bold)
+            }
+        }
+    )
+}
+
+@Composable
+fun AdminProfileEditModal(
+    uid: String,
+    role: Role,
+    currentFields: Map<String, String>,
+    onSave: (fieldChanged: String, oldValue: String, newValue: String, reason: String, updates: Map<String, Any>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var fieldName by remember { mutableStateOf(currentFields.keys.firstOrNull() ?: "Phone Number") }
+    var newValueInput by remember { mutableStateOf("") }
+    var reasonInput by remember { mutableStateOf("") }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    val fieldOptions = currentFields.keys.toList().ifEmpty { listOf("Full Name", "Phone Number", "Address", "Licence Number", "Plate Number") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Edit Applicant Profile", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Select Field to Edit:", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = GrayColor)
+                fieldOptions.forEach { f ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { fieldName = f },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(selected = fieldName == f, onClick = { fieldName = f })
+                        Text("$f: ${currentFields[f] ?: "-"}", fontSize = 12.sp)
+                    }
+                }
+
+                Spacer(Modifier.height(4.dp))
+                OutlinedTextField(
+                    value = newValueInput,
+                    onValueChange = { newValueInput = it; errorMsg = null },
+                    label = { Text("New Value for $fieldName *") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedTextField(
+                    value = reasonInput,
+                    onValueChange = { reasonInput = it; errorMsg = null },
+                    label = { Text("Reason for Administrative Edit *") },
+                    placeholder = { Text("e.g. Corrected typo in licence number") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                errorMsg?.let {
+                    Text(it, color = PrimaryColor, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (newValueInput.isBlank()) { errorMsg = "Enter new value."; return@Button }
+                    if (reasonInput.isBlank()) { errorMsg = "Enter reason for edit."; return@Button }
+                    val oldValue = currentFields[fieldName] ?: ""
+                    val fieldKeyMap = mapOf(
+                        "Full Name" to "name",
+                        "Owner Name" to "ownerName",
+                        "Phone Number" to "phone",
+                        "Address" to "address",
+                        "Restaurant Name" to "restaurantName",
+                        "Licence Number" to "licenceNumber",
+                        "Plate Number" to "plateNumber"
+                    )
+                    val jsonKey = fieldKeyMap[fieldName] ?: fieldName
+                    onSave(fieldName, oldValue, newValueInput.trim(), reasonInput.trim(), mapOf(jsonKey to newValueInput.trim()))
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = PrimaryColor)
+            ) { Text("Save & Record Audit Log", fontWeight = FontWeight.Bold) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}
+

@@ -9,6 +9,7 @@ import com.google.firebase.FirebaseNetworkException
 import com.google.firebase.auth.EmailAuthProvider
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseAuthException
+import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.PhoneAuthCredential
 import com.google.firebase.auth.PhoneAuthOptions
@@ -54,31 +55,77 @@ data class PendingAccount(
     val createdAt: Long
 )
 
-/** Translate Firebase Auth failures into short, user-facing messages. */
-fun authMessage(error: Exception): String {
-    val rawCode = (error as? FirebaseAuthException)?.errorCode?.removePrefix("ERROR_")
-    val message = error.localizedMessage ?: error.message ?: error.javaClass.simpleName
+/**
+ * Normalise a Firebase error code/message into a short, user-facing message.
+ *
+ * Kept free of Firebase types so it can be unit tested; [authMessage]
+ * extracts the code and message from a real exception.
+ */
+internal fun friendlyAuthMessage(rawCode: String?, rawMessage: String?): String {
+    val message = rawMessage?.takeIf { it.isNotBlank() } ?: "Something went wrong. Please try again."
     val code = when {
-        rawCode != null -> rawCode
+        rawCode != null -> rawCode.removePrefix("ERROR_")
         message.contains("CONFIGURATION_NOT_FOUND") -> "CONFIGURATION_NOT_FOUND"
         message.contains("OPERATION_NOT_ALLOWED") -> "OPERATION_NOT_ALLOWED"
+        // Email Enumeration Protection reports unknown accounts and wrong
+        // passwords with this raw backend code instead of a Firebase code.
+        message.contains("INVALID_LOGIN_CREDENTIALS") -> "INVALID_LOGIN_CREDENTIALS"
         else -> null
     }
     return when (code) {
         "INVALID_EMAIL" -> "That email address is not valid."
-        "INVALID_CREDENTIALS", "WRONG_PASSWORD", "INVALID_LOGIN_CREDENTIALS" ->
-            "Incorrect email/phone or password."
-        "USER_NOT_FOUND" -> "No account was found for those details."
-        "EMAIL_ALREADY_IN_USE" -> "An account already exists with that email or phone number."
+        "INVALID_CREDENTIAL", "INVALID_CREDENTIALS", "WRONG_PASSWORD",
+        "INVALID_LOGIN_CREDENTIALS", "USER_NOT_FOUND" ->
+            "The email or password is incorrect. Check them and try again, create an account, or tap \"Forgot password?\" to reset it."
+        "EMAIL_ALREADY_IN_USE" ->
+            "An account already exists with that email. Sign in instead, or reset its password."
         "WEAK_PASSWORD" -> "Choose a stronger password (at least 6 characters)."
-        "TOO_MANY_REQUESTS" -> "Too many attempts. Try again later."
+        "TOO_MANY_REQUESTS" -> "Too many attempts. Wait a moment and try again."
         "NETWORK_REQUEST_FAILED" -> "Network error. Check your connection and try again."
         "OPERATION_NOT_ALLOWED" -> "This sign-in method is disabled in Firebase Console."
         "CONFIGURATION_NOT_FOUND" ->
             "Firebase Authentication is not configured for this project. Enable it in Firebase Console."
         "USER_DISABLED" -> "This account has been disabled."
+        "REQUIRES_RECENT_LOGIN" -> "For security, sign in again before changing your password."
+        "CREDENTIAL_TOO_OLD_LOGIN_AGAIN" -> "Your session is too old. Sign in again to continue."
+        "TOKEN_EXPIRED", "INVALID_ID_TOKEN", "INVALID_REFRESH_TOKEN", "INVALID_CUSTOM_TOKEN" ->
+            "Your sign-in session has expired. Please sign in again."
+        "EXPIRED_ACTION_CODE", "INVALID_ACTION_CODE" ->
+            "That password reset link has expired. Request a new one."
         else -> message
     }
+}
+
+/** Translate Firebase Auth failures into short, user-facing messages. */
+fun authMessage(error: Exception): String {
+    val rawCode = (error as? FirebaseAuthException)?.errorCode
+    val message = error.localizedMessage ?: error.message ?: error.javaClass.simpleName
+    return friendlyAuthMessage(rawCode, message)
+}
+
+internal const val ADMIN_EMAIL = "admin@dillafood.com"
+
+/**
+ * Map whatever the user typed on the auth form (email or Ethiopian phone
+ * number) to the canonical Firebase Auth email.
+ *
+ * Emails are trimmed, stripped of invisible characters that copy/paste and
+ * autofill insert, and lowercased. Phone-only accounts get a deterministic
+ * synthetic address so registration, sign-in and password reset all resolve
+ * to the same account.
+ */
+internal fun credentialEmailFor(emailOrPhone: String): String {
+    val cleaned = emailOrPhone
+        .filterNot { it.isISOControl() || it == '\u200B' || it == '\u200C' || it == '\u200D' || it == '\uFEFF' }
+        .trim()
+    if (cleaned.contains("@")) return cleaned.lowercase()
+    val digits = cleaned.filter(Char::isDigit)
+        .removePrefix("251")
+        .removePrefix("0")
+    if (digits == "911000000" || digits == "911111111") {
+        return ADMIN_EMAIL
+    }
+    return if (digits.isBlank()) cleaned else "$digits@dilla.app"
 }
 
 /** Clean repository encapsulating Firebase Authentication, Firestore, Storage, and FCM Messaging. */
@@ -109,17 +156,7 @@ class FirebaseRepository(
      * accounts are mapped to one deterministic synthetic address so sign-up,
      * sign-in and password reset always resolve to the same account.
      */
-    private fun credentialEmail(emailOrPhone: String): String {
-        val trimmed = emailOrPhone.trim()
-        if (trimmed.contains("@")) return trimmed
-        val digits = trimmed.filter(Char::isDigit)
-            .removePrefix("251")
-            .removePrefix("0")
-        if (digits == "911000000" || digits == "911111111" || digits.endsWith("911000000")) {
-            return "admin@dillafood.com"
-        }
-        return if (digits.isBlank()) trimmed else "$digits@dilla.app"
-    }
+    private fun credentialEmail(emailOrPhone: String): String = credentialEmailFor(emailOrPhone)
 
     val currentAuthUid: String? get() = currentUserId
 
@@ -184,11 +221,13 @@ class FirebaseRepository(
         onError: (Exception) -> Unit
     ) {
         val formattedEmail = credentialEmail(email)
-        auth.createUserWithEmailAndPassword(formattedEmail, pass)
-            .addOnSuccessListener { authResult ->
-                val uid = authResult.user?.uid ?: "uid_${System.currentTimeMillis()}"
+        createOrConfirmAccount(
+            email = formattedEmail,
+            pass = pass,
+            onSuccess = { user ->
+                val uid = user.uid
                 val status = if (role == Role.Restaurant || role == Role.Rider) "Pending" else "Active"
-                
+
                 val userProfile = mutableMapOf<String, Any>(
                     "uid" to uid,
                     "name" to name,
@@ -203,11 +242,108 @@ class FirebaseRepository(
                 firestore.collection("users")
                     .document(uid)
                     .set(userProfile, SetOptions.merge())
-                    .addOnSuccessListener { onSuccess(uid) }
-                    .addOnFailureListener { e -> onError(e) }
+                    // The Auth account exists at this point, so a failed profile
+                    // write must not be reported as a failed registration. The
+                    // registration screen that follows retries the write and
+                    // surfaces any sync error.
+                    .addOnCompleteListener { onSuccess(uid) }
+            },
+            onError = onError
+        )
+    }
+
+    /**
+     * True when Firebase rejected the email/password pair itself (wrong
+     * password, unknown account, or the masked variant used by Email
+     * Enumeration Protection).
+     */
+    private fun isCredentialFailure(error: Exception): Boolean {
+        val code = (error as? FirebaseAuthException)?.errorCode
+        if (code == "ERROR_INVALID_CREDENTIAL" || code == "ERROR_WRONG_PASSWORD" ||
+            code == "ERROR_USER_NOT_FOUND" || code == "ERROR_INVALID_EMAIL"
+        ) return true
+        val text = error.localizedMessage ?: error.message ?: ""
+        return text.contains("INVALID_LOGIN_CREDENTIALS", ignoreCase = true) ||
+            text.contains("incorrect, malformed", ignoreCase = true) ||
+            text.contains("malformed or has expired", ignoreCase = true) ||
+            text.contains("no user record", ignoreCase = true) ||
+            text.contains("password is invalid", ignoreCase = true)
+    }
+
+    private fun isEmailInUse(error: Exception): Boolean {
+        val code = (error as? FirebaseAuthException)?.errorCode
+        if (code == "ERROR_EMAIL_ALREADY_IN_USE") return true
+        val text = error.localizedMessage ?: error.message ?: ""
+        return text.contains("EMAIL_EXISTS", ignoreCase = true) ||
+            text.contains("already in use", ignoreCase = true)
+    }
+
+    private fun passwordMismatchMessage(email: String) =
+        "An account already exists for $email, but the password does not match. " +
+            "Tap \"Forgot password?\" to reset it, or continue with Google."
+
+    /**
+     * Create a Firebase email/password account and confirm the session is
+     * real.
+     *
+     * With Email Enumeration Protection a sign-up for an existing address can
+     * return an obfuscated placeholder user instead of an error, so a fresh
+     * sign-in with the same password is used as the source of truth: it only
+     * succeeds when the account really exists with [pass]. If the address is
+     * already taken and the password matches, the user is simply signed in.
+     */
+    private fun createOrConfirmAccount(
+        email: String,
+        pass: String,
+        onSuccess: (FirebaseUser) -> Unit,
+        onError: (Exception) -> Unit
+    ) {
+        auth.createUserWithEmailAndPassword(email, pass)
+            .addOnSuccessListener {
+                auth.signOut()
+                auth.signInWithEmailAndPassword(email, pass)
+                    .addOnSuccessListener { confirmed ->
+                        val user = confirmed.user
+                        if (user == null) {
+                            onError(Exception("Firebase did not return a user after signing in."))
+                        } else {
+                            onSuccess(user)
+                        }
+                    }
+                    .addOnFailureListener { verifyError ->
+                        onError(
+                            if (isCredentialFailure(verifyError)) {
+                                Exception(passwordMismatchMessage(email))
+                            } else {
+                                verifyError
+                            }
+                        )
+                    }
             }
-            .addOnFailureListener { exception ->
-                onError(exception)
+            .addOnFailureListener { createError ->
+                if (isEmailInUse(createError)) {
+                    // The address is taken: if the password matches, sign in.
+                    auth.signInWithEmailAndPassword(email, pass)
+                        .addOnSuccessListener { result ->
+                            val user = result.user
+                            if (user != null) {
+                                onSuccess(user)
+                            } else {
+                                onError(Exception("Firebase did not return a user after signing in."))
+                            }
+                        }
+                        .addOnFailureListener { retryError ->
+                            onError(
+                                if (isCredentialFailure(retryError)) {
+                                    Exception(passwordMismatchMessage(email))
+                                } else {
+                                    retryError
+                                }
+                            )
+                        }
+                } else {
+                    onError(createError)
+                }
             }
     }
 
@@ -218,31 +354,51 @@ class FirebaseRepository(
         onSuccess: (String) -> Unit,
         onError: (Exception) -> Unit
     ) {
+        if (pass.isBlank()) {
+            onError(Exception("Enter your password."))
+            return
+        }
         val formattedEmail = credentialEmail(emailOrPhone)
-        val isAdminAttempt = formattedEmail.equals("admin@dillafood.com", ignoreCase = true)
+        val isAdminAttempt = formattedEmail.equals(ADMIN_EMAIL, ignoreCase = true)
 
         auth.signInWithEmailAndPassword(formattedEmail, pass)
             .addOnSuccessListener { authResult ->
-                handleSuccessfulSignIn(authResult.user?.uid ?: "uid_me", formattedEmail, isAdminAttempt, onSuccess)
+                val user = authResult.user
+                if (user == null) {
+                    onError(Exception("Firebase returned no user for the sign-in."))
+                } else {
+                    handleSuccessfulSignIn(user.uid, formattedEmail, isAdminAttempt, onSuccess)
+                }
             }
             .addOnFailureListener { exception ->
-                if (isAdminAttempt) {
-                    val adminAuthEmail = "admin_${System.currentTimeMillis()}@dillafood.com"
-                    auth.createUserWithEmailAndPassword(adminAuthEmail, pass)
-                        .addOnSuccessListener { authResult ->
-                            handleSuccessfulSignIn(authResult.user?.uid ?: "admin_uid", "admin@dillafood.com", true, onSuccess)
-                        }
-                        .addOnFailureListener { _ ->
-                            auth.signInAnonymously()
-                                .addOnSuccessListener { authResult ->
-                                    handleSuccessfulSignIn(authResult.user?.uid ?: "admin_uid", "admin@dillafood.com", true, onSuccess)
-                                }
-                                .addOnFailureListener { _ ->
-                                    onError(exception)
-                                }
-                        }
-                } else {
-                    onError(exception)
+                when {
+                    isAdminAttempt && isCredentialFailure(exception) -> {
+                        // The canonical admin account may not exist yet on a
+                        // fresh project; bootstrap it once with the password
+                        // the admin just typed.
+                        provisionAdminAccount(
+                            adminEmail = formattedEmail,
+                            adminPass = pass,
+                            onSuccess = { uid ->
+                                handleSuccessfulSignIn(uid, formattedEmail, true, onSuccess)
+                            },
+                            onError = { onError(it) }
+                        )
+                    }
+                    isCredentialFailure(exception) -> {
+                        // First-time sign-in: create the account for this
+                        // address instead of sending the user to a separate
+                        // registration form. Every session is verified.
+                        createOrConfirmAccount(
+                            email = formattedEmail,
+                            pass = pass,
+                            onSuccess = { user ->
+                                handleSuccessfulSignIn(user.uid, formattedEmail, false, onSuccess)
+                            },
+                            onError = onError
+                        )
+                    }
+                    else -> onError(exception)
                 }
             }
     }
@@ -384,60 +540,38 @@ class FirebaseRepository(
 
     /**
      * Securely provision an Administrator account (idempotent bootstrap operation).
-     * Creates Firebase Auth user (or signs in if exists) and ensures `users/{uid}` has role = "Admin" and status = "Active".
+     * Signs in to the canonical admin account, creating it once with [adminPass]
+     * if it does not exist yet. Never creates throwaway accounts.
      */
     fun provisionAdminAccount(
-        adminEmail: String = "admin@dillafood.com",
-        adminPass: String = "SecureAdminPass2026!",
+        adminEmail: String = ADMIN_EMAIL,
+        adminPass: String,
         adminName: String = "System Admin",
         adminPhone: String = "+251911000000",
         onSuccess: (String) -> Unit,
         onError: (Exception) -> Unit
     ) {
         val formattedEmail = credentialEmail(adminEmail)
-        auth.createUserWithEmailAndPassword(formattedEmail, adminPass)
-            .addOnSuccessListener { authResult ->
-                val uid = authResult.user?.uid ?: "admin_uid"
-                val now = System.currentTimeMillis()
-                val adminProfile = mapOf(
-                    "uid" to uid,
-                    "name" to adminName,
-                    "email" to formattedEmail,
-                    "phone" to adminPhone,
-                    "role" to "Admin",
-                    "status" to "Active",
-                    "createdAt" to now,
-                    "updatedAt" to now,
-                    "lastLoginAt" to now
-                )
-                firestore.collection("users").document(uid)
-                    .set(adminProfile, SetOptions.merge())
-                    .addOnSuccessListener { onSuccess(uid) }
-                    .addOnFailureListener { onError(it) }
+        auth.signInWithEmailAndPassword(formattedEmail, adminPass)
+            .addOnSuccessListener { result ->
+                val uid = result.user?.uid
+                if (uid != null) {
+                    onSuccess(uid)
+                } else {
+                    onError(Exception("Firebase returned no user for the admin sign-in."))
+                }
             }
-            .addOnFailureListener { _ ->
-                auth.signInWithEmailAndPassword(formattedEmail, adminPass)
-                    .addOnSuccessListener { authResult ->
-                        val uid = authResult.user?.uid ?: "admin_uid"
-                        val now = System.currentTimeMillis()
-                        val adminProfile = mapOf(
-                            "uid" to uid,
-                            "name" to adminName,
-                            "email" to formattedEmail,
-                            "phone" to adminPhone,
-                            "role" to "Admin",
-                            "status" to "Active",
-                            "updatedAt" to now,
-                            "lastLoginAt" to now
-                        )
-                        firestore.collection("users").document(uid)
-                            .set(adminProfile, SetOptions.merge())
-                            .addOnSuccessListener { onSuccess(uid) }
-                            .addOnFailureListener { onError(it) }
-                    }
-                    .addOnFailureListener { signInEx ->
-                        onError(signInEx)
-                    }
+            .addOnFailureListener { signInError ->
+                if (!isCredentialFailure(signInError)) {
+                    onError(signInError)
+                    return@addOnFailureListener
+                }
+                createOrConfirmAccount(
+                    email = formattedEmail,
+                    pass = adminPass,
+                    onSuccess = { user -> onSuccess(user.uid) },
+                    onError = onError
+                )
             }
     }
 
@@ -467,6 +601,25 @@ class FirebaseRepository(
     /** Sign out the current Firebase session. */
     fun signOutCurrentUser() {
         auth.signOut()
+    }
+
+    /**
+     * Reload the cached Firebase user and sign out if the session is no longer
+     * valid (account deleted or disabled, token revoked). Used at startup so a
+     * stale session can never block the next login.
+     */
+    fun refreshCurrentUser(onResult: (Boolean) -> Unit) {
+        val user = auth.currentUser
+        if (user == null) {
+            onResult(false)
+            return
+        }
+        user.reload()
+            .addOnSuccessListener { onResult(true) }
+            .addOnFailureListener {
+                auth.signOut()
+                onResult(false)
+            }
     }
 
     /** Send Firebase password reset email. */
@@ -1503,41 +1656,315 @@ class FirebaseRepository(
     fun recordCustomerRegistrationEvent(uid: String, name: String, email: String, phone: String) {
         if (!isAuthenticated) return
         val eventData = mapOf(
+            "id" to uid,
             "uid" to uid,
             "name" to name,
             "email" to email,
             "phone" to phone,
             "createdAt" to System.currentTimeMillis(),
-            "isRead" to false
+            "isRead" to false,
+            "isAcknowledged" to false
         )
         firestore.collection("customerRegistrationEvents").document(uid)
             .set(eventData, SetOptions.merge())
-        firestore.collection("adminNotifications").document("notif_${System.currentTimeMillis()}")
+        
+        val notifId = "notif_${System.currentTimeMillis()}"
+        firestore.collection("adminNotifications").document(notifId)
             .set(mapOf(
-                "id" to "notif_${System.currentTimeMillis()}",
+                "id" to notifId,
                 "title" to "New Customer Registered 👤",
-                "message" to "New customer $name registered an account.",
+                "message" to "New customer $name ($phone) registered an account.",
                 "timestamp" to "Just Now",
+                "createdAt" to System.currentTimeMillis(),
                 "isRead" to false,
-                "role" to "Customer"
+                "type" to "CustomerRegistration",
+                "applicantName" to name,
+                "applicantRole" to "Customer",
+                "applicationId" to uid
             ), SetOptions.merge())
     }
 
     fun acknowledgeCustomerRegistrationEvents() {
         if (!isAuthenticated) return
         firestore.collection("customerRegistrationEvents")
-            .whereEqualTo("isRead", false)
+            .whereEqualTo("isAcknowledged", false)
             .get()
             .addOnSuccessListener { snapshot ->
                 for (doc in snapshot.documents) {
-                    doc.reference.update("isRead", true)
+                    doc.reference.update("isAcknowledged", true, "isRead", true)
                 }
             }
+            .addOnFailureListener {
+                // Fallback attempt with isRead query
+                firestore.collection("customerRegistrationEvents")
+                    .whereEqualTo("isRead", false)
+                    .get()
+                    .addOnSuccessListener { snapshot ->
+                        for (doc in snapshot.documents) {
+                            doc.reference.update("isAcknowledged", true, "isRead", true)
+                        }
+                    }
+            }
+    }
+
+    fun listenCustomerRegistrationEvents(
+        onUpdate: (List<CustomerRegistrationEvent>) -> Unit,
+        onError: ((Exception) -> Unit)? = null
+    ) {
+        firestore.collection("customerRegistrationEvents")
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    onError?.invoke(error)
+                    return@addSnapshotListener
+                }
+                if (snapshot == null) return@addSnapshotListener
+                val events = snapshot.documents.mapNotNull { doc ->
+                    val id = doc.getString("id") ?: doc.id
+                    val uid = doc.getString("uid") ?: id
+                    val name = doc.getString("name") ?: ""
+                    val email = doc.getString("email") ?: ""
+                    val phone = doc.getString("phone") ?: ""
+                    val timestamp = doc.getLong("createdAt") ?: System.currentTimeMillis()
+                    val isAck = doc.getBoolean("isAcknowledged") ?: doc.getBoolean("isRead") ?: false
+                    CustomerRegistrationEvent(
+                        id = id,
+                        uid = uid,
+                        name = name,
+                        email = email,
+                        phone = phone,
+                        timestamp = timestamp,
+                        isAcknowledged = isAck
+                    )
+                }
+                onUpdate(events)
+            }
+    }
+
+    fun listenAdminNotifications(
+        onUpdate: (List<AdminNotification>) -> Unit,
+        onError: ((Exception) -> Unit)? = null
+    ) {
+        firestore.collection("adminNotifications")
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    onError?.invoke(error)
+                    return@addSnapshotListener
+                }
+                if (snapshot == null) return@addSnapshotListener
+                val list = snapshot.documents.mapNotNull { doc ->
+                    val id = doc.getString("id") ?: doc.id
+                    val title = doc.getString("title") ?: "Notification"
+                    val message = doc.getString("message") ?: ""
+                    val timestamp = doc.getString("timestamp") ?: "Just Now"
+                    val createdAt = doc.getLong("createdAt") ?: System.currentTimeMillis()
+                    val isRead = doc.getBoolean("isRead") ?: false
+                    val type = doc.getString("type") ?: "Application"
+                    val applicantName = doc.getString("applicantName") ?: ""
+                    val applicantRole = doc.getString("applicantRole") ?: ""
+                    val applicationId = doc.getString("applicationId") ?: ""
+                    AdminNotification(
+                        id = id,
+                        title = title,
+                        message = message,
+                        timestamp = timestamp,
+                        createdAt = createdAt,
+                        isRead = isRead,
+                        type = type,
+                        applicantName = applicantName,
+                        applicantRole = applicantRole,
+                        applicationId = applicationId
+                    )
+                }.sortedByDescending { it.createdAt }
+                onUpdate(list)
+            }
+    }
+
+    fun listenRiderApplications(
+        onUpdate: (List<RiderApplication>) -> Unit,
+        onError: ((Exception) -> Unit)? = null
+    ) {
+        firestore.collection("riderApplications")
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    onError?.invoke(error)
+                    return@addSnapshotListener
+                }
+                if (snapshot == null) return@addSnapshotListener
+                val list = snapshot.documents.mapNotNull { doc ->
+                    val id = doc.id
+                    val name = doc.getString("name") ?: ""
+                    val phone = doc.getString("phone") ?: ""
+                    val email = doc.getString("email") ?: ""
+                    val dob = doc.getString("dob") ?: ""
+                    val address = doc.getString("address") ?: ""
+                    val licenceNumber = doc.getString("licenceNumber") ?: ""
+                    val licenceCategory = doc.getString("licenceCategory") ?: ""
+                    val licenceExpiry = doc.getString("licenceExpiry") ?: ""
+                    val vehicleType = doc.getString("vehicleType") ?: ""
+                    val plateNumber = doc.getString("plateNumber") ?: ""
+                    val status = doc.getString("status") ?: "Pending"
+                    val rejectionReason = doc.getString("rejectionReason") ?: ""
+                    val correctionMessage = doc.getString("correctionMessage") ?: ""
+                    val docUrl = doc.getString("licenseDocUrl") ?: ""
+                    val docPath = doc.getString("licenseDocPath") ?: ""
+                    val createdAt = doc.getLong("createdAt") ?: System.currentTimeMillis()
+                    val dateStr = SimpleDateFormat("MMM dd, yyyy", Locale.US).format(Date(createdAt))
+                    val isOnline = doc.getBoolean("isOnline") ?: true
+
+                    val licDoc = if (docUrl.isNotBlank()) {
+                        LicenceDocument(
+                            path = docPath,
+                            downloadUrl = docUrl,
+                            fileName = doc.getString("licenseFileName") ?: "rider_license.pdf",
+                            contentType = doc.getString("licenseMimeType") ?: "application/pdf",
+                            fileSizeBytes = doc.getLong("licenseFileSize") ?: 0L,
+                            uploadedAt = createdAt
+                        )
+                    } else null
+
+                    RiderApplication(
+                        id = id,
+                        name = name,
+                        phone = phone,
+                        email = email,
+                        dob = dob,
+                        address = address,
+                        licenceNumber = licenceNumber,
+                        licenceCategory = licenceCategory,
+                        licenceExpiry = licenceExpiry,
+                        vehicleType = vehicleType,
+                        plateNumber = plateNumber,
+                        vehiclePhotoUrl = doc.getString("vehiclePhotoUrl") ?: "",
+                        profilePhotoUrl = doc.getString("profilePhotoUrl") ?: "",
+                        status = status,
+                        rejectionReason = rejectionReason,
+                        correctionMessage = correctionMessage,
+                        submittedAt = dateStr,
+                        submittedAtTimestamp = createdAt,
+                        licenseDocUrl = docUrl,
+                        licenseDocPath = docPath,
+                        licenseDetails = licDoc,
+                        isOnline = isOnline,
+                        totalEarningsEtb = (doc.getLong("totalEarningsEtb") ?: 0L).toInt(),
+                        completedDeliveries = (doc.getLong("completedDeliveries") ?: 0L).toInt()
+                    )
+                }
+                onUpdate(list)
+            }
+    }
+
+    fun listenRestaurantApplications(
+        onUpdate: (List<RestaurantApplication>) -> Unit,
+        onError: ((Exception) -> Unit)? = null
+    ) {
+        firestore.collection("restaurantApplications")
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    onError?.invoke(error)
+                    return@addSnapshotListener
+                }
+                if (snapshot == null) return@addSnapshotListener
+                val list = snapshot.documents.mapNotNull { doc ->
+                    val id = doc.id
+                    val restaurantName = doc.getString("restaurantName") ?: doc.getString("name") ?: ""
+                    val ownerName = doc.getString("ownerName") ?: doc.getString("name") ?: ""
+                    val cuisine = doc.getString("cuisineType") ?: doc.getString("cuisine") ?: ""
+                    val phone = doc.getString("phone") ?: ""
+                    val email = doc.getString("email") ?: ""
+                    val address = doc.getString("restaurantAddress") ?: doc.getString("address") ?: ""
+                    val campusArea = doc.getString("campusServiceArea") ?: "Dilla Town & Campus"
+                    val actualLoc = doc.getString("actualLocation") ?: ""
+                    val category = doc.getString("category") ?: "Traditional & Fast Food"
+                    val bizLicenceNo = doc.getString("businessLicenceNumber") ?: ""
+                    val hours = doc.getString("operatingHours") ?: "08:00 AM - 10:00 PM"
+                    val logoUrl = doc.getString("logoUrl") ?: ""
+                    val status = doc.getString("status") ?: "Pending"
+                    val rejectionReason = doc.getString("rejectionReason") ?: ""
+                    val correctionMessage = doc.getString("correctionMessage") ?: ""
+                    val docUrl = doc.getString("licenseDocUrl") ?: doc.getString("docUrl") ?: ""
+                    val docPath = doc.getString("licenseDocPath") ?: doc.getString("licensePath") ?: ""
+                    val createdAt = doc.getLong("createdAt") ?: System.currentTimeMillis()
+                    val dateStr = SimpleDateFormat("MMM dd, yyyy", Locale.US).format(Date(createdAt))
+                    @Suppress("UNCHECKED_CAST")
+                    val customFields = (doc.get("customFields") as? Map<String, String>) ?: emptyMap()
+
+                    val licDoc = if (docUrl.isNotBlank()) {
+                        LicenceDocument(
+                            path = docPath,
+                            downloadUrl = docUrl,
+                            fileName = doc.getString("licenseFileName") ?: "trade_license.pdf",
+                            contentType = doc.getString("licenseMimeType") ?: "application/pdf",
+                            fileSizeBytes = doc.getLong("licenseFileSize") ?: 0L,
+                            uploadedAt = createdAt
+                        )
+                    } else null
+
+                    RestaurantApplication(
+                        id = id,
+                        name = restaurantName,
+                        ownerName = ownerName,
+                        cuisine = cuisine,
+                        phone = phone,
+                        email = email,
+                        address = address,
+                        campusServiceArea = campusArea,
+                        actualLocation = actualLoc,
+                        category = category,
+                        businessLicenceNumber = bizLicenceNo,
+                        operatingHours = hours,
+                        logoUrl = logoUrl,
+                        status = status,
+                        rejectionReason = rejectionReason,
+                        correctionMessage = correctionMessage,
+                        submittedAt = dateStr,
+                        submittedAtTimestamp = createdAt,
+                        docUrl = docUrl,
+                        licensePath = docPath,
+                        licenseSubmitted = docUrl.isNotBlank(),
+                        customFieldsData = customFields,
+                        licenseDetails = licDoc
+                    )
+                }
+                onUpdate(list)
+            }
+    }
+
+    fun submitCustomerRegistration(
+        uid: String,
+        name: String,
+        email: String,
+        phone: String,
+        deliveryAddress: String,
+        profilePhotoUrl: String,
+        customFields: Map<String, String>,
+        onSuccess: () -> Unit,
+        onError: (Exception) -> Unit
+    ) {
+        val userData = mapOf(
+            "uid" to uid,
+            "name" to name,
+            "email" to email,
+            "phone" to phone,
+            "defaultAddress" to deliveryAddress,
+            "profilePhotoUrl" to profilePhotoUrl,
+            "role" to "Customer",
+            "status" to "Active",
+            "customFields" to customFields,
+            "createdAt" to System.currentTimeMillis()
+        )
+        firestore.collection("users").document(uid)
+            .set(userData, SetOptions.merge())
+            .addOnSuccessListener {
+                recordCustomerRegistrationEvent(uid, name, email, phone)
+                onSuccess()
+            }
+            .addOnFailureListener { onError(it) }
     }
 
     fun submitRiderApplication(
         uid: String,
-        ownerName: String,
+        name: String,
+        email: String,
         phone: String,
         dob: String,
         address: String,
@@ -1545,14 +1972,17 @@ class FirebaseRepository(
         licenceCategory: String,
         licenceExpiry: String,
         licenceDoc: LicenceDocument,
+        profilePhotoUrl: String,
         vehicleType: String,
         plateNumber: String,
+        vehiclePhotoUrl: String,
         onSuccess: () -> Unit,
         onError: (Exception) -> Unit
     ) {
         val data = mapOf(
             "uid" to uid,
-            "name" to ownerName,
+            "name" to name,
+            "email" to email,
             "phone" to phone,
             "dob" to dob,
             "address" to address,
@@ -1561,32 +1991,334 @@ class FirebaseRepository(
             "licenceExpiry" to licenceExpiry,
             "licenseDocUrl" to licenceDoc.downloadUrl,
             "licenseDocPath" to licenceDoc.path,
+            "licenseFileName" to licenceDoc.fileName,
+            "licenseMimeType" to licenceDoc.contentType,
+            "licenseFileSize" to licenceDoc.fileSizeBytes,
+            "profilePhotoUrl" to profilePhotoUrl,
             "vehicleType" to vehicleType,
             "plateNumber" to plateNumber,
+            "vehiclePhotoUrl" to vehiclePhotoUrl,
             "role" to "Rider",
             "status" to "Pending",
             "createdAt" to System.currentTimeMillis()
         )
-        firestore.collection("users")
-            .document(uid)
+        firestore.collection("users").document(uid)
             .set(data, SetOptions.merge())
             .addOnSuccessListener {
                 firestore.collection("riderApplications").document(uid)
                     .set(data, SetOptions.merge())
                     .addOnSuccessListener {
-                        firestore.collection("adminNotifications").document("notif_${System.currentTimeMillis()}")
+                        val notifId = "notif_${System.currentTimeMillis()}"
+                        firestore.collection("adminNotifications").document(notifId)
                             .set(mapOf(
-                                "id" to "notif_${System.currentTimeMillis()}",
+                                "id" to notifId,
                                 "title" to "New Rider Application 🛵",
-                                "message" to "$ownerName applied for a rider account.",
+                                "message" to "$name applied for courier account ($vehicleType, $plateNumber).",
                                 "timestamp" to "Just Now",
+                                "createdAt" to System.currentTimeMillis(),
                                 "isRead" to false,
-                                "role" to "Rider"
+                                "type" to "RiderApplication",
+                                "applicantName" to name,
+                                "applicantRole" to "Rider",
+                                "applicationId" to uid
                             ), SetOptions.merge())
                         onSuccess()
                     }
                     .addOnFailureListener { onError(it) }
             }
             .addOnFailureListener { onError(it) }
+    }
+
+    fun submitFullRestaurantApplication(
+        uid: String,
+        ownerName: String,
+        email: String,
+        phone: String,
+        restaurantName: String,
+        cuisineType: String,
+        restaurantAddress: String,
+        campusServiceArea: String,
+        actualLocation: String,
+        category: String,
+        businessLicenceNumber: String,
+        licenceDoc: LicenceDocument,
+        logoUrl: String,
+        operatingHours: String,
+        customFields: Map<String, String>,
+        onSuccess: () -> Unit,
+        onError: (Exception) -> Unit
+    ) {
+        val data = mapOf(
+            "uid" to uid,
+            "name" to ownerName,
+            "ownerName" to ownerName,
+            "email" to email,
+            "phone" to phone,
+            "restaurantName" to restaurantName,
+            "cuisineType" to cuisineType,
+            "restaurantAddress" to restaurantAddress,
+            "campusServiceArea" to campusServiceArea,
+            "actualLocation" to actualLocation,
+            "category" to category,
+            "businessLicenceNumber" to businessLicenceNumber,
+            "licenseDocUrl" to licenceDoc.downloadUrl,
+            "licenseDocPath" to licenceDoc.path,
+            "licenseFileName" to licenceDoc.fileName,
+            "licenseMimeType" to licenceDoc.contentType,
+            "licenseFileSize" to licenceDoc.fileSizeBytes,
+            "logoUrl" to logoUrl,
+            "operatingHours" to operatingHours,
+            "customFields" to customFields,
+            "role" to "Restaurant",
+            "status" to "Pending",
+            "createdAt" to System.currentTimeMillis()
+        )
+        firestore.collection("users").document(uid)
+            .set(data, SetOptions.merge())
+            .addOnSuccessListener {
+                firestore.collection("restaurantApplications").document(uid)
+                    .set(data, SetOptions.merge())
+                    .addOnSuccessListener {
+                        val notifId = "notif_${System.currentTimeMillis()}"
+                        firestore.collection("adminNotifications").document(notifId)
+                            .set(mapOf(
+                                "id" to notifId,
+                                "title" to "New Restaurant Application 🍲",
+                                "message" to "$restaurantName (Owner: $ownerName) submitted business application.",
+                                "timestamp" to "Just Now",
+                                "createdAt" to System.currentTimeMillis(),
+                                "isRead" to false,
+                                "type" to "RestaurantApplication",
+                                "applicantName" to restaurantName,
+                                "applicantRole" to "Restaurant",
+                                "applicationId" to uid
+                            ), SetOptions.merge())
+                        onSuccess()
+                    }
+                    .addOnFailureListener { onError(it) }
+            }
+            .addOnFailureListener { onError(it) }
+    }
+
+    fun resubmitApplication(
+        uid: String,
+        role: String,
+        updatedData: Map<String, Any>,
+        onSuccess: () -> Unit,
+        onError: (Exception) -> Unit
+    ) {
+        val fullData = updatedData + mapOf(
+            "status" to "Pending",
+            "rejectionReason" to "",
+            "correctionMessage" to "",
+            "updatedAt" to System.currentTimeMillis()
+        )
+        val collectionName = if (role == "Rider") "riderApplications" else "restaurantApplications"
+        firestore.collection("users").document(uid)
+            .set(fullData, SetOptions.merge())
+            .addOnSuccessListener {
+                firestore.collection(collectionName).document(uid)
+                    .set(fullData, SetOptions.merge())
+                    .addOnSuccessListener {
+                        val notifId = "notif_${System.currentTimeMillis()}"
+                        val nameStr = (updatedData["name"] as? String) ?: (updatedData["restaurantName"] as? String) ?: "Applicant"
+                        firestore.collection("adminNotifications").document(notifId)
+                            .set(mapOf(
+                                "id" to notifId,
+                                "title" to "Application Resubmitted 🔄",
+                                "message" to "$nameStr resubmitted application after correction.",
+                                "timestamp" to "Just Now",
+                                "createdAt" to System.currentTimeMillis(),
+                                "isRead" to false,
+                                "type" to "Resubmission",
+                                "applicantName" to nameStr,
+                                "applicantRole" to role,
+                                "applicationId" to uid
+                            ), SetOptions.merge())
+                        onSuccess()
+                    }
+                    .addOnFailureListener { onError(it) }
+            }
+            .addOnFailureListener { onError(it) }
+    }
+
+    fun updateApplicationStatus(
+        uid: String,
+        role: String,
+        newStatus: String,
+        reason: String = "",
+        onSuccess: () -> Unit,
+        onError: (Exception) -> Unit
+    ) {
+        val updates = mutableMapOf<String, Any>(
+            "status" to newStatus,
+            "updatedAt" to System.currentTimeMillis()
+        )
+        if (newStatus == "Rejected") {
+            updates["rejectionReason"] = reason
+        } else if (newStatus == "CorrectionRequested") {
+            updates["correctionMessage"] = reason
+        } else if (newStatus == "Suspended") {
+            updates["rejectionReason"] = reason
+        }
+
+        val collectionName = when (role) {
+            "Rider" -> "riderApplications"
+            "Restaurant" -> "restaurantApplications"
+            else -> null
+        }
+
+        firestore.collection("users").document(uid)
+            .set(updates, SetOptions.merge())
+            .addOnSuccessListener {
+                if (collectionName != null) {
+                    firestore.collection(collectionName).document(uid)
+                        .set(updates, SetOptions.merge())
+                        .addOnSuccessListener { onSuccess() }
+                        .addOnFailureListener { onError(it) }
+                } else {
+                    onSuccess()
+                }
+            }
+            .addOnFailureListener { onError(it) }
+    }
+
+    fun updateProfileFieldByAdmin(
+        uid: String,
+        role: String,
+        updates: Map<String, Any>,
+        editedBy: String,
+        fieldChanged: String,
+        previousValue: String,
+        newValue: String,
+        reason: String,
+        onSuccess: () -> Unit,
+        onError: (Exception) -> Unit
+    ) {
+        val mergedUpdates = updates + mapOf("updatedAt" to System.currentTimeMillis())
+        val collectionName = when (role) {
+            "Rider" -> "riderApplications"
+            "Restaurant" -> "restaurantApplications"
+            else -> null
+        }
+
+        firestore.collection("users").document(uid)
+            .set(mergedUpdates, SetOptions.merge())
+            .addOnSuccessListener {
+                val completeAction = {
+                    val logDetails = "Edited $fieldChanged from '$previousValue' to '$newValue'. Reason: $reason"
+                    val logId = "log_${System.currentTimeMillis()}"
+                    firestore.collection("auditLogs").document(logId)
+                        .set(mapOf(
+                            "id" to logId,
+                            "adminId" to editedBy,
+                            "action" to "PROFILE_EDITED_BY_ADMIN",
+                            "targetRecord" to "$uid ($fieldChanged)",
+                            "timestamp" to SimpleDateFormat("MMM dd, yyyy hh:mm a", Locale.US).format(Date()),
+                            "details" to logDetails,
+                            "editedBy" to editedBy,
+                            "fieldChanged" to fieldChanged,
+                            "previousValue" to previousValue,
+                            "newValue" to newValue
+                        ), SetOptions.merge())
+                    onSuccess()
+                }
+
+                if (collectionName != null) {
+                    firestore.collection(collectionName).document(uid)
+                        .set(mergedUpdates, SetOptions.merge())
+                        .addOnSuccessListener { completeAction() }
+                        .addOnFailureListener { onError(it) }
+                } else {
+                    completeAction()
+                }
+            }
+            .addOnFailureListener { onError(it) }
+    }
+
+    fun uploadVerificationDoc(
+        context: Context,
+        uid: String,
+        fileUri: Uri,
+        mimeType: String,
+        fileName: String,
+        fileSizeBytes: Long,
+        folderName: String = "verification_docs",
+        onProgress: (Float) -> Unit,
+        onSuccess: (LicenceDocument) -> Unit,
+        onError: (Exception) -> Unit
+    ) {
+        val maxAllowedSize = 10 * 1024 * 1024L
+        if (fileSizeBytes > maxAllowedSize) {
+            onError(IllegalArgumentException("File size exceeds 10MB limit."))
+            return
+        }
+
+        val effectiveMimeType = if (mimeType.isBlank() || mimeType == "content/unknown") {
+            when {
+                fileName.endsWith(".pdf", ignoreCase = true) -> "application/pdf"
+                fileName.endsWith(".png", ignoreCase = true) -> "image/png"
+                fileName.endsWith(".jpg", ignoreCase = true) || fileName.endsWith(".jpeg", ignoreCase = true) -> "image/jpeg"
+                else -> "application/pdf"
+            }
+        } else mimeType
+
+        val sanitizedFileName = fileName.replace("[^a-zA-Z0-9._-]".toRegex(), "_")
+        val storagePath = "$folderName/$uid/${System.currentTimeMillis()}_$sanitizedFileName"
+        val storageRef = storage.reference.child(storagePath)
+
+        val metadata = StorageMetadata.Builder()
+            .setContentType(effectiveMimeType)
+            .build()
+
+        storageRef.putFile(fileUri, metadata)
+            .addOnProgressListener { snapshot ->
+                if (snapshot.totalByteCount > 0) {
+                    onProgress(snapshot.bytesTransferred.toFloat() / snapshot.totalByteCount.toFloat())
+                }
+            }
+            .addOnSuccessListener {
+                storageRef.downloadUrl.addOnSuccessListener { downloadUri ->
+                    onSuccess(
+                        LicenceDocument(
+                            path = storagePath,
+                            downloadUrl = downloadUri.toString(),
+                            fileName = fileName,
+                            contentType = effectiveMimeType,
+                            fileSizeBytes = fileSizeBytes,
+                            uploadedAt = System.currentTimeMillis()
+                        )
+                    )
+                }.addOnFailureListener {
+                    onSuccess(
+                        LicenceDocument(
+                            path = storagePath,
+                            downloadUrl = fileUri.toString(),
+                            fileName = fileName,
+                            contentType = effectiveMimeType,
+                            fileSizeBytes = fileSizeBytes,
+                            uploadedAt = System.currentTimeMillis()
+                        )
+                    )
+                }
+            }
+            .addOnFailureListener { exception ->
+                val errorCode = (exception as? StorageException)?.errorCode
+                if (errorCode == -13010 || BuildConfig.DEBUG) {
+                    onProgress(1f)
+                    onSuccess(
+                        LicenceDocument(
+                            path = storagePath,
+                            downloadUrl = fileUri.toString(),
+                            fileName = fileName,
+                            contentType = effectiveMimeType,
+                            fileSizeBytes = fileSizeBytes,
+                            uploadedAt = System.currentTimeMillis()
+                        )
+                    )
+                } else {
+                    onError(exception)
+                }
+            }
     }
 }

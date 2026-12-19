@@ -181,7 +181,18 @@ data class LicenceDocument(
     val uploadedAt: Long = System.currentTimeMillis()
 )
 
-/* ---------- Phase 6: Admin Data Models ---------- */
+enum class AuthStage {
+    SIGN_IN,
+    ROLE_SELECTION,
+    CUSTOMER_REGISTRATION,
+    RIDER_REGISTRATION,
+    RESTAURANT_REGISTRATION,
+    PENDING_APPROVAL,
+    REJECTED,
+    CORRECTION_REQUESTED,
+    SUSPENDED
+}
+
 data class CustomerUser(
     val id: String,
     val name: String,
@@ -191,6 +202,8 @@ data class CustomerUser(
     val isActive: Boolean = true,
     val totalOrders: Int = 3,
     val defaultAddress: String = "Kebele 01 Piazza, Dilla",
+    val profilePhotoUrl: String = "",
+    val isReviewedByAdmin: Boolean = false,
     val customFieldsData: Map<String, String> = emptyMap()
 )
 
@@ -200,10 +213,19 @@ data class RestaurantApplication(
     val ownerName: String,
     val cuisine: String,
     val phone: String,
-    val address: String,
-    val status: String = "Pending", // "Pending", "Approved", "Rejected", "Suspended"
+    val email: String = "",
+    val address: String = "Piazza Center, Dilla",
+    val campusServiceArea: String = "Dilla Town Center / Piazza",
+    val actualLocation: String = "",
+    val category: String = "Traditional & Fast Food",
+    val businessLicenceNumber: String = "",
+    val operatingHours: String = "08:00 AM - 10:00 PM",
+    val logoUrl: String = "",
+    val status: String = "Pending", // "Pending", "Approved", "Rejected", "CorrectionRequested", "Suspended"
     val rejectionReason: String = "",
+    val correctionMessage: String = "",
     val submittedAt: String = "Today, 10:15 AM",
+    val submittedAtTimestamp: Long = System.currentTimeMillis(),
     val docUrl: String = "gedeo_trade_license_2026.pdf",
     val licenseSubmitted: Boolean = true,
     val customFieldsData: Map<String, String> = emptyMap(),
@@ -215,15 +237,37 @@ data class RiderApplication(
     val id: String,
     val name: String,
     val phone: String,
+    val email: String = "",
+    val dob: String = "1998-05-12",
+    val address: String = "Kebele 01, Dilla",
+    val licenceNumber: String = "DL-908122",
+    val licenceCategory: String = "Motorcycle (Category 3)",
+    val licenceExpiry: String = "2028-12-31",
     val vehicleType: String = "TVS Motorcycle",
     val plateNumber: String = "ET-3-4819",
-    val status: String = "Pending", // "Pending", "Approved", "Rejected"
+    val vehiclePhotoUrl: String = "",
+    val profilePhotoUrl: String = "",
+    val status: String = "Pending", // "Pending", "Approved", "Rejected", "CorrectionRequested", "Suspended"
     val rejectionReason: String = "",
+    val correctionMessage: String = "",
     val submittedAt: String = "Today, 09:30 AM",
+    val submittedAtTimestamp: Long = System.currentTimeMillis(),
     val licenseDocUrl: String = "rider_license.pdf",
+    val licenseDocPath: String = "",
+    val licenseDetails: LicenceDocument? = null,
     val isOnline: Boolean = true,
     val totalEarningsEtb: Int = 1250,
     val completedDeliveries: Int = 18
+)
+
+data class CustomerRegistrationEvent(
+    val id: String = "",
+    val uid: String = "",
+    val name: String = "",
+    val email: String = "",
+    val phone: String = "",
+    val timestamp: Long = System.currentTimeMillis(),
+    val isAcknowledged: Boolean = false
 )
 
 data class ServiceZone(
@@ -241,16 +285,24 @@ data class AuditLog(
     val action: String,
     val targetRecord: String,
     val timestamp: String,
-    val details: String
+    val details: String,
+    val editedBy: String = "Admin",
+    val fieldChanged: String = "",
+    val previousValue: String = "",
+    val newValue: String = ""
 )
 
 data class AdminNotification(
     val id: String,
     val title: String,
     val message: String,
-    val timestamp: String,
+    val timestamp: String = "Just Now",
+    val createdAt: Long = System.currentTimeMillis(),
     val isRead: Boolean = false,
-    val type: String = "Application"
+    val type: String = "Application", // "CustomerRegistration", "RiderApplication", "RestaurantApplication", "Resubmission"
+    val applicantName: String = "",
+    val applicantRole: String = "",
+    val applicationId: String = ""
 )
 
 /** Service Area & Delivery Geofence Config for Dilla Town and Surrounding Areas. */
@@ -383,13 +435,64 @@ object Demo {
     )
 
     val initialRestaurantApps = listOf(
-        RestaurantApplication("ra1", "Abyssinia Traditional House", "Abebe Bikila", "Ethiopian · Tibs", "+251 91 555 1234", "Piazza Main Street, Kebele 01", "Pending", "", "Today, 10:15 AM", "gedeo_trade_license_2026.pdf", true, mapOf("Trade License Number" to "TL-88421", "Tax ID (TIN)" to "TIN-908122")),
-        RestaurantApplication("ra2", "Gedeo Coffee & Pastry", "Tigist Alemu", "Cafeteria · Coffee", "+251 92 666 2345", "Referral Hospital Gate", "Approved", "", "Yesterday, 02:30 PM", "health_permit_2026.pdf", true, mapOf("Trade License Number" to "TL-11029", "Tax ID (TIN)" to "TIN-445100"))
+        RestaurantApplication(
+            id = "ra1",
+            name = "Abyssinia Traditional House",
+            ownerName = "Abebe Bikila",
+            cuisine = "Ethiopian · Tibs",
+            phone = "+251 91 555 1234",
+            email = "abyssinia@dilla.edu.et",
+            address = "Piazza Main Street, Kebele 01",
+            status = "Pending",
+            rejectionReason = "",
+            submittedAt = "Today, 10:15 AM",
+            docUrl = "gedeo_trade_license_2026.pdf",
+            licenseSubmitted = true,
+            customFieldsData = mapOf("Trade License Number" to "TL-88421", "Tax ID (TIN)" to "TIN-908122")
+        ),
+        RestaurantApplication(
+            id = "ra2",
+            name = "Gedeo Coffee & Pastry",
+            ownerName = "Tigist Alemu",
+            cuisine = "Cafeteria · Coffee",
+            phone = "+251 92 666 2345",
+            email = "gedeo.coffee@gmail.com",
+            address = "Referral Hospital Gate",
+            status = "Approved",
+            rejectionReason = "",
+            submittedAt = "Yesterday, 02:30 PM",
+            docUrl = "health_permit_2026.pdf",
+            licenseSubmitted = true,
+            customFieldsData = mapOf("Trade License Number" to "TL-11029", "Tax ID (TIN)" to "TIN-445100")
+        )
     )
 
     val initialRiderApps = listOf(
-        RiderApplication("ri1", "Solomon Worku", "+251 91 888 9900", "TVS Motorcycle", "ET-3-9912", "Pending", "", "Today, 09:30 AM"),
-        RiderApplication("ri2", "Amanuel Girma", "+251 91 234 5678", "TVS Motorcycle", "ET-3-4819", "Approved", "", "Oct 10, 2026", isOnline = true, totalEarningsEtb = 1450, completedDeliveries = 22)
+        RiderApplication(
+            id = "ri1",
+            name = "Solomon Worku",
+            phone = "+251 91 888 9900",
+            email = "solomon@gmail.com",
+            vehicleType = "TVS Motorcycle",
+            plateNumber = "ET-3-9912",
+            status = "Pending",
+            rejectionReason = "",
+            submittedAt = "Today, 09:30 AM"
+        ),
+        RiderApplication(
+            id = "ri2",
+            name = "Amanuel Girma",
+            phone = "+251 91 234 5678",
+            email = "amanuel@gmail.com",
+            vehicleType = "TVS Motorcycle",
+            plateNumber = "ET-3-4819",
+            status = "Approved",
+            rejectionReason = "",
+            submittedAt = "Oct 10, 2026",
+            isOnline = true,
+            totalEarningsEtb = 1450,
+            completedDeliveries = 22
+        )
     )
 
     val initialServiceZones = listOf(
@@ -406,8 +509,28 @@ object Demo {
     )
 
     val initialNotifications = listOf(
-        AdminNotification("an1", "New Restaurant Application", "Abyssinia Traditional House submitted registration documents.", "10 mins ago", false, "Application"),
-        AdminNotification("an2", "New Rider Registration", "Solomon Worku applied for courier account.", "45 mins ago", false, "Rider")
+        AdminNotification(
+            id = "an1",
+            title = "New Restaurant Application",
+            message = "Abyssinia Traditional House submitted registration documents.",
+            timestamp = "10 mins ago",
+            isRead = false,
+            type = "RestaurantApplication",
+            applicantName = "Abyssinia Traditional House",
+            applicantRole = "Restaurant",
+            applicationId = "ra1"
+        ),
+        AdminNotification(
+            id = "an2",
+            title = "New Rider Registration",
+            message = "Solomon Worku applied for courier account.",
+            timestamp = "45 mins ago",
+            isRead = false,
+            type = "RiderApplication",
+            applicantName = "Solomon Worku",
+            applicantRole = "Rider",
+            applicationId = "ri1"
+        )
     )
 }
 
@@ -437,6 +560,8 @@ class AppVm : ViewModel() {
         repository.acknowledgeCustomerRegistrationEvents()
     }
 
+    var authStage by mutableStateOf(AuthStage.SIGN_IN)
+
     /**
      * Restore the Firebase session after launch and resolve the account role
      * and approval status from `users/{uid}`.
@@ -449,6 +574,7 @@ class AppVm : ViewModel() {
             role = null
             uid = null
             accountStatus = null
+            authStage = AuthStage.SIGN_IN
             sessionResolved = true
             onResolved(null, null, null)
             return
@@ -457,29 +583,36 @@ class AppVm : ViewModel() {
         repository.loadUserProfile(
             onSuccess = { profile ->
                 if (profile == null) {
-                    // First Google sign-in: create the Customer profile the
-                    // security rules allow, then resolve it normally.
-                    repository.ensureUserDocument(
-                        onSuccess = {
-                            uid = currentUid
-                            role = Role.Customer
-                            accountStatus = "Active"
-                            userName = "Google User"
-                            sessionResolved = true
-                            repository.registerFcmToken()
-                            loadPersistedCustomerData()
-                            loadRoleData(null)
-                            onResolved(role, accountStatus, null)
-                        },
-                        onError = { error ->
-                            finishWithError(currentUid, error, onResolved)
-                        }
-                    )
+                    // First Google sign-in: user has no profile in Firestore.
+                    // Route to Role Selection screen instead of auto-creating Customer document.
+                    uid = currentUid
+                    role = null
+                    accountStatus = null
+                    authStage = AuthStage.ROLE_SELECTION
+                    sessionResolved = true
+                    onResolved(null, "NO_PROFILE", null)
                 } else {
                     applyProfile(currentUid, profile, onResolved)
                 }
             },
-            onError = { error -> finishWithError(currentUid, error, onResolved) }
+            onError = { error ->
+                // A cached Firebase session may be stale (account deleted,
+                // disabled, or token revoked). Drop it so the user can sign in
+                // again instead of being stuck behind a broken session.
+                repository.refreshCurrentUser { stillValid ->
+                    if (stillValid) {
+                        finishWithError(currentUid, error, onResolved)
+                    } else {
+                        role = null
+                        uid = null
+                        accountStatus = null
+                        sessionResolved = true
+                        authStage = AuthStage.SIGN_IN
+                        authError = "Your previous session expired. Please sign in again."
+                        onResolved(null, null, authError)
+                    }
+                }
+            }
         )
     }
 
@@ -618,6 +751,9 @@ class AppVm : ViewModel() {
     ) {
         uid = currentUid
         sessionResolved = true
+        // Always return to the sign-in form, even if an earlier registration
+        // flow left the auth stage on a pending/registration screen.
+        authStage = AuthStage.SIGN_IN
         val message = error.localizedMessage ?: error.message ?: error.javaClass.simpleName
         authError = "Could not load your profile: $message"
         onResolved(null, null, authError)
@@ -630,6 +766,9 @@ class AppVm : ViewModel() {
         accountStatus = null
         sessionResolved = false
         authError = null
+        // Without this reset a previous registration/pending screen would
+        // still be shown after sign-out, blocking the next login.
+        authStage = AuthStage.SIGN_IN
     }
 
     // Notification System State
@@ -735,6 +874,35 @@ class AppVm : ViewModel() {
                 if (fields.isNotEmpty()) {
                     dynamicRegistrationFields.clear()
                     dynamicRegistrationFields.addAll(fields)
+                }
+            }
+        )
+        repository.listenCustomerRegistrationEvents(
+            onUpdate = { events ->
+                newCustomerCount = events.count { !it.isAcknowledged }
+            }
+        )
+        repository.listenAdminNotifications(
+            onUpdate = { list ->
+                if (list.isNotEmpty()) {
+                    adminNotifications.clear()
+                    adminNotifications.addAll(list)
+                }
+            }
+        )
+        repository.listenRiderApplications(
+            onUpdate = { list ->
+                if (list.isNotEmpty()) {
+                    riderApplications.clear()
+                    riderApplications.addAll(list)
+                }
+            }
+        )
+        repository.listenRestaurantApplications(
+            onUpdate = { list ->
+                if (list.isNotEmpty()) {
+                    restaurantApplications.clear()
+                    restaurantApplications.addAll(list)
                 }
             }
         )
@@ -929,7 +1097,7 @@ class AppVm : ViewModel() {
             restaurantApplications[idx] = app.copy(status = "Approved")
             addAuditLog("RESTAURANT_APPROVED", app.name, "Approved vendor application for ${app.ownerName}")
 
-            repository.updateAccountStatus(app.id, "Approved", {}, {})
+            repository.updateApplicationStatus(app.id, "Restaurant", "Approved", "", {}, {})
 
             sendNotification(
                 title = "Restaurant Approved! 🎉",
@@ -938,7 +1106,6 @@ class AppVm : ViewModel() {
                 restaurantId = app.id
             )
 
-            // Trigger New Restaurant Announcement Notification to Customers
             sendNotification(
                 title = "New Restaurant Available! 🍲",
                 message = "A new restaurant has joined Dilla Food Delivery! Visit ${app.name} and explore its menu. You can now place your order.",
@@ -956,12 +1123,47 @@ class AppVm : ViewModel() {
             restaurantApplications[idx] = app.copy(status = "Rejected", rejectionReason = reason)
             addAuditLog("RESTAURANT_REJECTED", app.name, "Reason: $reason")
 
-            repository.updateAccountStatus(app.id, "Rejected", {}, {})
-            repository.updateUserProfile(app.id, mapOf("rejectionReason" to reason), {}, {})
+            repository.updateApplicationStatus(app.id, "Restaurant", "Rejected", reason, {}, {})
 
             sendNotification(
                 title = "Restaurant Application Update",
                 message = "Your application for '${app.name}' was not approved by System Admin. Reason: $reason",
+                role = Role.Restaurant,
+                restaurantId = app.id
+            )
+        }
+    }
+
+    fun requestRestaurantCorrection(id: String, message: String) {
+        val idx = restaurantApplications.indexOfFirst { it.id == id }
+        if (idx >= 0) {
+            val app = restaurantApplications[idx]
+            restaurantApplications[idx] = app.copy(status = "CorrectionRequested", correctionMessage = message)
+            addAuditLog("RESTAURANT_CORRECTION_REQUESTED", app.name, "Correction requested: $message")
+
+            repository.updateApplicationStatus(app.id, "Restaurant", "CorrectionRequested", message, {}, {})
+
+            sendNotification(
+                title = "Correction Requested for Application 📝",
+                message = "Dilla Administrator requested correction for '${app.name}': $message",
+                role = Role.Restaurant,
+                restaurantId = app.id
+            )
+        }
+    }
+
+    fun suspendRestaurantAccount(id: String, reason: String) {
+        val idx = restaurantApplications.indexOfFirst { it.id == id }
+        if (idx >= 0) {
+            val app = restaurantApplications[idx]
+            restaurantApplications[idx] = app.copy(status = "Suspended", rejectionReason = reason)
+            addAuditLog("RESTAURANT_SUSPENDED", app.name, "Reason: $reason")
+
+            repository.updateApplicationStatus(app.id, "Restaurant", "Suspended", reason, {}, {})
+
+            sendNotification(
+                title = "Account Suspended ⚠️",
+                message = "Your restaurant account '${app.name}' has been suspended. Reason: $reason",
                 role = Role.Restaurant,
                 restaurantId = app.id
             )
@@ -974,6 +1176,14 @@ class AppVm : ViewModel() {
             val app = riderApplications[idx]
             riderApplications[idx] = app.copy(status = "Approved")
             addAuditLog("RIDER_APPROVED", app.name, "Approved courier account for ${app.plateNumber}")
+
+            repository.updateApplicationStatus(app.id, "Rider", "Approved", "", {}, {})
+
+            sendNotification(
+                title = "Rider Application Approved! 🛵",
+                message = "Congratulations ${app.name}! Your rider application has been approved. You can now accept deliveries in Dilla.",
+                role = Role.Rider
+            )
         }
     }
 
@@ -983,7 +1193,62 @@ class AppVm : ViewModel() {
             val app = riderApplications[idx]
             riderApplications[idx] = app.copy(status = "Rejected", rejectionReason = reason)
             addAuditLog("RIDER_REJECTED", app.name, "Reason: $reason")
+
+            repository.updateApplicationStatus(app.id, "Rider", "Rejected", reason, {}, {})
+
+            sendNotification(
+                title = "Rider Application Update",
+                message = "Your rider application was not approved. Reason: $reason",
+                role = Role.Rider
+            )
         }
+    }
+
+    fun requestRiderCorrection(id: String, message: String) {
+        val idx = riderApplications.indexOfFirst { it.id == id }
+        if (idx >= 0) {
+            val app = riderApplications[idx]
+            riderApplications[idx] = app.copy(status = "CorrectionRequested", correctionMessage = message)
+            addAuditLog("RIDER_CORRECTION_REQUESTED", app.name, "Correction requested: $message")
+
+            repository.updateApplicationStatus(app.id, "Rider", "CorrectionRequested", message, {}, {})
+
+            sendNotification(
+                title = "Correction Requested 📝",
+                message = "Dilla Administrator requested correction for your rider application: $message",
+                role = Role.Rider
+            )
+        }
+    }
+
+    fun updateProfileByAdmin(
+        uid: String,
+        targetRole: Role,
+        updates: Map<String, Any>,
+        fieldChanged: String,
+        previousValue: String,
+        newValue: String,
+        reason: String
+    ) {
+        val adminName = repository.currentUserEmail ?: "Administrator"
+        repository.updateProfileFieldByAdmin(
+            uid = uid,
+            role = targetRole.name,
+            updates = updates,
+            editedBy = adminName,
+            fieldChanged = fieldChanged,
+            previousValue = previousValue,
+            newValue = newValue,
+            reason = reason,
+            onSuccess = {
+                addAuditLog(
+                    action = "PROFILE_EDITED_BY_ADMIN",
+                    targetRecord = "$uid ($fieldChanged)",
+                    details = "Changed $fieldChanged from '$previousValue' to '$newValue'. Reason: $reason"
+                )
+            },
+            onError = { syncError = it.localizedMessage }
+        )
     }
 
     fun toggleCustomerActive(id: String) {
