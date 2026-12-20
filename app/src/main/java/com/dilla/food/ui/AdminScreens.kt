@@ -44,9 +44,11 @@ fun AdminMainShell(
         "Riders" to Icons.Default.Place,
         "Orders" to Icons.Default.List,
         "Categories" to Icons.Default.List,
+        "Food Items" to Icons.Default.List,
         "Zones" to Icons.Default.LocationOn,
         "Reports" to Icons.Default.DateRange,
         "Audit" to Icons.Default.Lock,
+        "Notifications" to Icons.Default.Notifications,
         "Settings" to Icons.Default.Settings
     )
 
@@ -63,12 +65,13 @@ fun AdminMainShell(
                 "orders" -> selectedTab = 4
                 "monitoring" -> selectedTab = 4
                 "categories" -> selectedTab = 5
-                "zones" -> selectedTab = 6
-                "fees" -> selectedTab = 6
-                "reports" -> selectedTab = 7
-                "notifications" -> selectedTab = 0
-                "audit" -> selectedTab = 8
-                "settings" -> selectedTab = 9
+                "food_items" -> selectedTab = 6
+                "zones" -> selectedTab = 7
+                "fees" -> selectedTab = 7
+                "reports" -> selectedTab = 8
+                "notifications" -> selectedTab = 10
+                "audit" -> selectedTab = 9
+                "settings" -> selectedTab = 11
                 "change_pass" -> onOpenChangePass()
                 "logout" -> onSignOut()
             }
@@ -151,9 +154,11 @@ fun AdminMainShell(
                     3 -> AdminRidersView(vm)
                     4 -> AdminOrdersView(vm)
                     5 -> AdminCategoriesView(vm)
-                    6 -> AdminZonesView(vm)
-                    7 -> AdminReportsView(vm)
-                    8 -> AdminAuditView(vm)
+                    6 -> AdminFoodItemsView(vm)
+                    7 -> AdminZonesView(vm)
+                    8 -> AdminReportsView(vm)
+                    9 -> AdminAuditView(vm)
+                    10 -> AdminNotificationsView(vm)
                     else -> AdminSettingsView(vm, onOpenFirebaseDiagnostics, onSignOut)
                 }
             }
@@ -1796,3 +1801,165 @@ fun AdminProfileEditModal(
     )
 }
 
+
+/* ---------- Notifications View ---------- */
+@Composable
+private fun AdminNotificationsView(vm: AppVm) {
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(SurfaceBg)
+    ) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "Admin Notifications (${vm.adminNotifications.count { !it.isRead }} unread)",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                color = InkColor
+            )
+            TextButton(onClick = {
+                vm.adminNotifications.filter { !it.isRead }.forEach { vm.markAdminNotificationRead(it.id) }
+            }) {
+                Text("Mark All Read", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = PrimaryColor)
+            }
+        }
+        if (vm.adminNotifications.isEmpty()) {
+            EmptyState("No notifications", "Application, rider and customer updates will appear here.")
+        } else {
+            LazyColumn(
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                items(vm.adminNotifications) { notif ->
+                    SoftCard(
+                        Modifier.clickable { if (!notif.isRead) vm.markAdminNotificationRead(notif.id) }
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                Modifier
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(if (notif.isRead) SurfaceBg else PrimaryColor.copy(alpha = 0.12f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Default.Notifications,
+                                    contentDescription = null,
+                                    tint = if (notif.isRead) GrayColor else PrimaryColor,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            Column(Modifier.weight(1f)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(notif.title, fontWeight = FontWeight.Bold, fontSize = 13.sp, color = InkColor)
+                                    Spacer(Modifier.width(6.dp))
+                                    if (!notif.isRead) StatusChip("New", PrimaryColor)
+                                }
+                                Text(notif.message, fontSize = 11.sp, color = GrayColor, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Text(notif.timestamp, fontSize = 9.sp, color = GrayColor, modifier = Modifier.padding(top = 2.dp))
+                            }
+                            if (notif.applicantRole.isNotBlank()) StatusChip(notif.applicantRole, SecondaryColor)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* ---------- Food Item Verification View ---------- */
+@Composable
+private fun AdminFoodItemsView(vm: AppVm) {
+    var query by remember { mutableStateOf("") }
+    val items = vm.restaurantMenuList.filter {
+        query.isBlank() ||
+            it.name.contains(query, ignoreCase = true) ||
+            it.restaurantName.contains(query, ignoreCase = true)
+    }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text("Food Item Verification (${items.size})", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = InkColor)
+        Text(
+            "Halal certification and family-size flags are managed here. Customers only see a dish as halal after an administrator verifies it.",
+            fontSize = 11.sp,
+            color = GrayColor
+        )
+        OutlinedTextField(
+            value = query,
+            onValueChange = { query = it },
+            label = { Text("Search dishes or restaurants") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(items) { item ->
+                val isAvailable = item.id !in vm.unavailable
+                SoftCard {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(item.emoji, fontSize = 24.sp)
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(item.name, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = InkColor)
+                            Text("${item.restaurantName} · ${item.category} · ${etb(item.priceEtb)}", fontSize = 11.sp, color = GrayColor)
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        StatusChip(
+                            when (item.halalVerificationStatus) {
+                                "Verified" -> "Halal Verified"
+                                "Rejected" -> "Halal Rejected"
+                                else -> "Halal Unverified"
+                            },
+                            when (item.halalVerificationStatus) {
+                                "Verified" -> TertiaryColor
+                                "Rejected" -> PrimaryColor
+                                else -> GrayColor
+                            }
+                        )
+                        StatusChip(if (isAvailable) "Available" else "Unavailable", if (isAvailable) TertiaryColor else GrayColor)
+                        if (item.isFamilySize) StatusChip("Family Size", SecondaryColor)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (item.halalVerificationStatus != "Verified") {
+                            OutlineButton("Verify Halal", Modifier.weight(1f)) { vm.setHalalVerification(item.id, "Verified") }
+                        }
+                        if (item.halalVerificationStatus != "Rejected") {
+                            OutlineButton("Reject", Modifier.weight(1f)) { vm.setHalalVerification(item.id, "Rejected") }
+                        }
+                        if (item.halalVerificationStatus != "Unverified") {
+                            OutlineButton("Reset", Modifier.weight(1f)) { vm.setHalalVerification(item.id, "Unverified") }
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Family size", fontSize = 12.sp, color = InkColor, modifier = Modifier.weight(1f))
+                        Switch(
+                            item.isFamilySize,
+                            { vm.toggleFamilySize(item.id) },
+                            colors = SwitchDefaults.colors(checkedTrackColor = PrimaryColor)
+                        )
+                        Text("Available", fontSize = 12.sp, color = InkColor)
+                        Switch(
+                            isAvailable,
+                            { vm.toggleMenuItemAvailability(item.id) },
+                            colors = SwitchDefaults.colors(checkedTrackColor = PrimaryColor)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

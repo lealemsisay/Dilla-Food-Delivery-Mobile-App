@@ -212,4 +212,78 @@ class DillaAppUnitTests {
         // Unknown errors keep the original Firebase text.
         assertEquals("Custom failure", friendlyAuthMessage(null, "Custom failure"))
     }
+
+    @Test
+    fun testUnder150FilterExcludesExactly150() {
+        val cheap = MenuItem("t1", "Cheap", "", 149, "Lunch", "🍲")
+        val edge = MenuItem("t2", "Edge", "", 150, "Lunch", "🍲")
+        val pricey = MenuItem("t3", "Pricey", "", 151, "Lunch", "🍲")
+        assertTrue(cheap.matchesDietaryFilter("Under 150 ETB"))
+        assertFalse(edge.matchesDietaryFilter("Under 150 ETB"))
+        assertFalse(pricey.matchesDietaryFilter("Under 150 ETB"))
+    }
+
+    @Test
+    fun testHalalFilterRequiresAdminVerification() {
+        val unverified = MenuItem("h1", "Unverified", "", 100, "Lunch", "🍲", isHalal = true)
+        // isHalal alone is not a certification.
+        assertFalse(unverified.matchesDietaryFilter("Halal Certified"))
+        val verified = unverified.copy(halalVerificationStatus = "Verified")
+        assertTrue(verified.matchesDietaryFilter("Halal Certified"))
+        val rejected = unverified.copy(isHalal = false, halalVerificationStatus = "Rejected")
+        assertFalse(rejected.matchesDietaryFilter("Halal Certified"))
+    }
+
+    @Test
+    fun testFamilySizeFilterUsesExplicitFlag() {
+        val regular = MenuItem("f1", "Regular", "", 100, "Lunch", "🍲")
+        assertFalse(regular.matchesDietaryFilter("Family Sized (4-8p)"))
+        assertTrue(regular.copy(isFamilySize = true).matchesDietaryFilter("Family Sized (4-8p)"))
+    }
+
+    @Test
+    fun testFilterAndSortLowestPriceAndNewest() {
+        val older = MenuItem("s1", "Older expensive", "", 300, "Lunch", "🍲", createdAt = 1000L)
+        val newer = MenuItem("s2", "Newer cheap", "", 50, "Lunch", "🍲", createdAt = 2000L)
+        val items = listOf(older, newer)
+        assertEquals(listOf("s2", "s1"), filterAndSortDishes(items, sortOption = "Lowest Price").map { it.id })
+        assertEquals(listOf("s2", "s1"), filterAndSortDishes(items, sortOption = "Newest").map { it.id })
+        // Unavailable items are removed before sorting.
+        assertEquals(
+            listOf("s1"),
+            filterAndSortDishes(items, unavailableIds = listOf("s2"), sortOption = "Lowest Price").map { it.id }
+        )
+    }
+
+    @Test
+    fun testCombinedFiltersAndCategoryMatching() {
+        val item = MenuItem(
+            id = "c1", name = "Shiro", description = "", priceEtb = 120,
+            category = "Fasting Food", emoji = "🍲", isFasting = true,
+            isFamilySize = true, createdAt = 5L
+        )
+        assertTrue(
+            filterAndSortDishes(
+                listOf(item),
+                query = "shiro",
+                categoryFilter = "Fasting",
+                dietaryFilter = "Family Sized (4-8p)"
+            ).isNotEmpty()
+        )
+        assertTrue(filterAndSortDishes(listOf(item), dietaryFilter = "Under 150 ETB").isNotEmpty())
+        assertTrue(filterAndSortDishes(listOf(item), dietaryFilter = "Halal Certified").isEmpty())
+        assertTrue(filterAndSortDishes(listOf(item), categoryFilter = "Drinks").isEmpty())
+        assertTrue(filterAndSortDishes(listOf(item), query = "burger").isEmpty())
+    }
+
+    @Test
+    fun testOrderStatusTransitions() {
+        assertTrue(isOrderTransitionAllowed(OrderStatus.Pending, OrderStatus.Accepted))
+        assertTrue(isOrderTransitionAllowed(OrderStatus.Ready, OrderStatus.InTransit))
+        assertTrue(isOrderTransitionAllowed(OrderStatus.InTransit, OrderStatus.Delivered))
+        assertTrue(isOrderTransitionAllowed(OrderStatus.InTransit, OrderStatus.Rejected))
+        assertFalse(isOrderTransitionAllowed(OrderStatus.Pending, OrderStatus.Delivered))
+        assertFalse(isOrderTransitionAllowed(OrderStatus.Delivered, OrderStatus.InTransit))
+        assertFalse(isOrderTransitionAllowed(OrderStatus.Delivered, OrderStatus.Rejected))
+    }
 }

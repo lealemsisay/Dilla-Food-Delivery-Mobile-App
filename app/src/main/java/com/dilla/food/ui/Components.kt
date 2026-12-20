@@ -190,6 +190,7 @@ fun GlobalRoleDrawer(
                 DrawerMenuItem("Order Management", Icons.Default.List, "orders"),
                 DrawerMenuItem("Live Delivery Monitoring", Icons.Default.LocationOn, "monitoring"),
                 DrawerMenuItem("Food Categories Management", Icons.Default.List, "categories"),
+                DrawerMenuItem("Food Item Verification", Icons.Default.List, "food_items"),
                 DrawerMenuItem("Service Zones", Icons.Default.LocationOn, "zones"),
                 DrawerMenuItem("Delivery Fees", Icons.Default.CheckCircle, "fees"),
                 DrawerMenuItem("Reports", Icons.Default.DateRange, "reports"),
@@ -566,20 +567,13 @@ fun DietaryChipsBar(
     }
 }
 
-/** Category Carousel. */
+/** Category Carousel driven by the categories that actually exist in the data. */
 @Composable
 fun CategoryChipsCarousel(
     selectedCategory: String,
+    categories: List<Pair<String, String>>,
     onSelectCategory: (String) -> Unit
 ) {
-    val categories = listOf(
-        "All Feeds" to "🍲",
-        "Traditional" to "🥩",
-        "Fast Food" to "🍔",
-        "Campus Cafes" to "☕",
-        "Juice & Drinks" to "🥑",
-        "Late Night" to "🌙"
-    )
     LazyRow(
         Modifier
             .fillMaxWidth()

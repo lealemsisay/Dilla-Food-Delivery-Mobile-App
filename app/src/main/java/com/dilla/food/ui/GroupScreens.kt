@@ -160,7 +160,12 @@ fun FriendsScreen(vm: AppVm, onBack: () -> Unit, onProceed: () -> Unit) {
 @Composable
 fun FoodScreen(vm: AppVm, onBack: () -> Unit, onCheckout: () -> Unit) {
     var query by remember { mutableStateOf("") }
-    val filteredMenu = vm.menu.filter { it.name.contains(query, ignoreCase = true) || it.category.contains(query, ignoreCase = true) }
+    // Only this restaurant's dishes: demo seeds and live items posted by the
+    // restaurant share the same restaurantId field.
+    val restaurantMenu = remember(vm.restaurant.id, vm.restaurantMenuList.size) {
+        vm.restaurantMenuList.filter { it.restaurantId == vm.restaurant.id && it.id !in vm.unavailable }
+    }
+    val filteredMenu = restaurantMenu.filter { it.name.contains(query, ignoreCase = true) || it.category.contains(query, ignoreCase = true) }
 
     Column(Modifier.fillMaxSize().background(PageBg)) {
         ScreenHeader("Kitchen Menu · ${vm.restaurant.name}", onBack)
@@ -194,6 +199,9 @@ fun FoodScreen(vm: AppVm, onBack: () -> Unit, onCheckout: () -> Unit) {
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            if (filteredMenu.isEmpty()) {
+                item { EmptyState("No dishes on this menu yet", "This restaurant has not posted dishes matching your search.") }
+            }
             items(filteredMenu) { item ->
                 val qty = vm.qtyOf(vm.activeId, item.id)
                 SoftCard {
@@ -252,6 +260,7 @@ fun FoodScreen(vm: AppVm, onBack: () -> Unit, onCheckout: () -> Unit) {
 @Composable
 fun CheckoutScreen(vm: AppVm, onBack: () -> Unit, onPlaced: (String) -> Unit) {
     var payment by remember { mutableStateOf("Cash on delivery") }
+    var isPlacing by remember { mutableStateOf(false) }
     var showAddressModal by remember { mutableStateOf(false) }
     val slots = listOf<String?>(null, "Deliver Now (30 min)", "Lunch Break (1:15 PM)", "Evening 7:00 PM")
 
@@ -315,8 +324,9 @@ fun CheckoutScreen(vm: AppVm, onBack: () -> Unit, onPlaced: (String) -> Unit) {
                     }
                     Spacer(Modifier.height(6.dp))
                     vm.cart.filter { it.personId == p.id }.forEach { line ->
+                        val dishName = vm.menuItem(line.itemId)?.name ?: line.itemId
                         Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("${line.qty}x ${vm.menu.first { it.id == line.itemId }.name}", fontSize = 12.sp, color = InkColor)
+                            Text("${line.qty}x $dishName", fontSize = 12.sp, color = InkColor)
                             Text(etb(vm.price(line.itemId) * line.qty), fontSize = 12.sp, color = GrayColor)
                         }
                     }
@@ -346,6 +356,20 @@ fun CheckoutScreen(vm: AppVm, onBack: () -> Unit, onPlaced: (String) -> Unit) {
             shadowElevation = 16.dp
         ) {
             Column(Modifier.padding(16.dp)) {
+                Text("Payment Method", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = InkColor)
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("Cash on delivery", "telebirr on delivery").forEach { method ->
+                        Pill(method, payment == method) { payment = method }
+                    }
+                }
+                Text(
+                    "Payment is collected by the rider on delivery - no online charge is made by this app.",
+                    fontSize = 10.sp,
+                    color = GrayColor,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+                Spacer(Modifier.height(10.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Activate Equal Payment Split", Modifier.weight(1f), fontWeight = FontWeight.Bold, fontSize = 14.sp, color = InkColor)
                     Switch(
@@ -360,7 +384,11 @@ fun CheckoutScreen(vm: AppVm, onBack: () -> Unit, onPlaced: (String) -> Unit) {
                     Text("Total to Pay:", Modifier.weight(1f), fontSize = 12.sp, color = GrayColor)
                     Text(etb(vm.grandTotal()), fontWeight = FontWeight.ExtraBold, fontSize = 18.sp, color = PrimaryColor)
                 }
-                PrimaryButton("Make Payment of ${etb(vm.grandTotal())}", enabled = vm.cart.isNotEmpty()) {
+                PrimaryButton(
+                    "Make Payment of ${etb(vm.grandTotal())}",
+                    enabled = vm.cart.isNotEmpty() && !isPlacing
+                ) {
+                    isPlacing = true
                     onPlaced(vm.placeOrder(payment + if (vm.splitOn) " (split)" else ""))
                 }
             }

@@ -1,6 +1,7 @@
 package com.dilla.food
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -17,6 +18,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -37,37 +41,88 @@ import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
 
 class MainActivity : ComponentActivity() {
+    private var pendingOrderId by mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        consumeIntent(intent)
         setContent {
             DillaAppTheme {
-                App()
+                App(
+                    pendingOrderId = pendingOrderId,
+                    onPendingOrderHandled = { pendingOrderId = null }
+                )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        consumeIntent(intent)
+    }
+
+    private fun consumeIntent(intent: Intent?) {
+        val orderId = intent?.getStringExtra(NotificationHelper.EXTRA_ORDER_ID)
+        if (!orderId.isNullOrBlank()) pendingOrderId = orderId
     }
 }
 
 @Composable
-fun App(vm: AppVm = viewModel()) {
+fun App(
+    vm: AppVm = viewModel(),
+    pendingOrderId: String? = null,
+    onPendingOrderHandled: () -> Unit = {}
+) {
     val nav = rememberNavController()
     val context = LocalContext.current
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { }
 
+    // Channels can be created without permission; the permission dialog is
+    // requested later (see the sessionResolved effect below).
     LaunchedEffect(Unit) {
-        NotificationHelper.ensureChannel(context)
+        NotificationHelper.ensureChannels(context)
+    }
+
+    // Ask for POST_NOTIFICATIONS only once, after the user signs in and
+    // understands what notifications are for. The flag is stored before the
+    // dialog opens, so a denial (or "don't ask again") is never repeated.
+    // Android 12 and below have no runtime permission for notifications.
+    LaunchedEffect(vm.sessionResolved) {
+        if (!vm.sessionResolved || vm.role == null) return@LaunchedEffect
+        NotificationHelper.ensureChannels(context)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            NotificationHelper.shouldRequestPermission(context) &&
             ContextCompat.checkSelfPermission(
                 context,
                 Manifest.permission.POST_NOTIFICATIONS
             ) != PackageManager.PERMISSION_GRANTED
         ) {
+            NotificationHelper.markPermissionRequested(context)
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
-    fun signOut(n: NavHostController) {
-        vm.signOutAccount()
+
+    // Post brand-new notifications (order updates, approvals...) to the
+    // Android notification bar. FCM messages are shown by the messaging
+    // service itself; NotificationHelper de-duplicates the echo from the
+    // Firestore history listener. Old history entries are never re-posted.
+    val latestNotification = vm.notifications.firstOrNull()
+    LaunchedEffect(latestNotification?.id) {
+        val notification = latestNotification ?: return@LaunchedEffect
+        if (notification.isRead) return@LaunchedEffect
+        if (System.currentTimeMillis() - notification.createdAt > 30_000) return@LaunchedEffect
+        NotificationHelper.show(
+            context = context,
+            title = notification.title,
+            body = notification.message,
+            orderId = notification.orderId
+        )
+    }
+
+    fun signOut(n: NavHostController) {        vm.signOutAccount()
         try {
             val options = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
                 .requestIdToken(BuildConfig.GOOGLE_WEB_CLIENT_ID)
@@ -84,14 +139,36 @@ fun App(vm: AppVm = viewModel()) {
         else -> role.name.lowercase()
     }
 
+    // A notification tap that arrives while the app is already running (the
+    // cold-start case is handled by the splash screen below).
+    LaunchedEffect(pendingOrderId, vm.sessionResolved) {
+        val orderId = pendingOrderId ?: return@LaunchedEffect
+        val currentRoute = nav.currentBackStackEntry?.destination?.route
+        if (currentRoute == null || currentRoute == "splash") return@LaunchedEffect
+        if (vm.repository.isAuthenticated) {
+            nav.navigate("order/$orderId") { launchSingleTop = true }
+        } else {
+            nav.navigate("signin") { launchSingleTop = true }
+        }
+        onPendingOrderHandled()
+    }
+
     Box(Modifier.fillMaxWidth()) {
     NavHost(nav, startDestination = "splash") {
         composable("splash") {
             SplashScreen {
                 vm.resolveSession { role, status, _ ->
-                    nav.navigate(destinationFor(role, status)) {
-                        popUpTo("splash") { inclusive = true }
+                    val orderId = pendingOrderId
+                    val target = when {
+                        orderId != null && role != null -> "order/$orderId"
+                        orderId != null -> "signin"
+                        else -> destinationFor(role, status)
                     }
+                    nav.navigate(target) {
+                        popUpTo("splash") { inclusive = true }
+                        launchSingleTop = true
+                    }
+                    if (orderId != null) onPendingOrderHandled()
                 }
             }
         }
@@ -112,6 +189,9 @@ fun App(vm: AppVm = viewModel()) {
                 onOpenOrder = { nav.navigate("order/$it") },
                 onOpenProfile = { nav.navigate("profile") },
                 onOpenChangePass = { nav.navigate("change_pass") },
+                onOpenReports = { nav.navigate("customer_reports") },
+                onOpenRestaurant = { nav.navigate("food") },
+                onOpenCheckout = { nav.navigate("checkout") },
                 onSignOut = { signOut(nav) }
             )
         }
@@ -148,6 +228,7 @@ fun App(vm: AppVm = viewModel()) {
             CheckoutScreen(vm, { nav.popBackStack() }) { id: String -> nav.navigate("order/$id") { popUpTo("customer") } }
         }
         composable("order/{id}") { e -> OrderDetailScreen(vm, e.arguments?.getString("id") ?: "") { nav.popBackStack() } }
+        composable("customer_reports") { CustomerReportScreen(vm) { nav.popBackStack() } }
 
         // Debug-only Firebase diagnostics. The route does not exist in release builds.
         if (BuildConfig.DEBUG) {

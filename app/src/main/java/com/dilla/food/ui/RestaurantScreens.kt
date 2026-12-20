@@ -40,7 +40,8 @@ fun RestaurantMainShell(
         "Menu" to Icons.Default.List,
         "Scheduled" to Icons.Default.DateRange,
         "Reports" to Icons.Default.Place,
-        "Settings" to Icons.Default.Settings
+        "Settings" to Icons.Default.Settings,
+        "Alerts" to Icons.Default.Notifications
     )
 
     GlobalRoleDrawer(
@@ -57,7 +58,7 @@ fun RestaurantMainShell(
                 "profile" -> onOpenProfile()
                 "location" -> selectedTab = 0
                 "reports" -> selectedTab = 4
-                "notifications" -> selectedTab = 0
+                "notifications" -> selectedTab = 6
                 "settings" -> selectedTab = 5
                 "change_pass" -> onOpenChangePass()
                 "logout" -> onSignOut()
@@ -144,7 +145,8 @@ fun RestaurantMainShell(
                     2 -> RestaurantMenuView(vm)
                     3 -> RestaurantScheduledView(vm)
                     4 -> RestaurantReportsView(vm)
-                    else -> RestaurantSettingsView(vm, onSignOut)
+                    5 -> RestaurantSettingsView(vm, onSignOut)
+                    else -> CustomerNotificationCenter(vm, {}, openDrawer)
                 }
             }
         }

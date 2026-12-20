@@ -45,19 +45,81 @@ data class MenuItem(
     val id: String,
     val name: String,
     val description: String,
-    val priceEtb: Int,
+    val priceEtb: Int, // current selling price in ETB
     val category: String,
     val emoji: String,
     val isFasting: Boolean = false,
-    val isHalal: Boolean = true,
+    // Certification is only trusted when an administrator verifies it:
+    // isHalal stays false until halalVerificationStatus == "Verified".
+    val isHalal: Boolean = false,
     val prepTimeMin: Int = 15,
     val restaurantId: String = "r1",
     val restaurantName: String = "Lucy Traditional Kitchen",
     val photoUri: String = "",
     val imageList: List<String> = emptyList(), // Up to 7 photos per food item
     val createdAt: Long = System.currentTimeMillis(),
-    val updatedAt: Long = System.currentTimeMillis()
-)
+    val updatedAt: Long = System.currentTimeMillis(),
+    // Added at the end so existing positional constructor calls keep working.
+    val halalVerificationStatus: String = "Unverified", // Unverified | Verified | Rejected
+    val isFamilySize: Boolean = false // explicit family-portion flag, set by the restaurant/admin
+) {
+    /** True only when an administrator has verified the halal certification. */
+    val isHalalCertified: Boolean
+        get() = isHalal && halalVerificationStatus == "Verified"
+}
+
+/**
+ * Diet / price filter matching, kept as a pure function so it is unit tested.
+ * "Under 150 ETB" is strictly below 150 (an item at exactly 150 is excluded).
+ */
+fun MenuItem.matchesDietaryFilter(filter: String): Boolean = when (filter) {
+    "All Cuisines", "All Feeds" -> true
+    "Fasting (Tsom)" -> isFasting
+    "Halal Certified" -> isHalalCertified
+    "Family Sized (4-8p)" -> isFamilySize
+    "Under 150 ETB" -> priceEtb < 150
+    else -> true
+}
+
+/** Category chip matching: exact match first, then a loose contains in either direction. */
+fun MenuItem.matchesCategoryFilter(filter: String): Boolean {
+    if (filter.isBlank() || filter == "All Feeds" || filter == "All Cuisines") return true
+    return category.equals(filter, ignoreCase = true) ||
+        category.contains(filter, ignoreCase = true) ||
+        filter.contains(category, ignoreCase = true)
+}
+
+/**
+ * Apply the search box, category chip, dietary chip and sort option to a menu
+ * list. Unavailable items are removed first; sorting uses the real price and
+ * creation timestamp of each item.
+ */
+fun filterAndSortDishes(
+    items: List<MenuItem>,
+    unavailableIds: Collection<String> = emptyList(),
+    query: String = "",
+    categoryFilter: String = "All Feeds",
+    dietaryFilter: String = "All Cuisines",
+    sortOption: String = "Lowest Price"
+): List<MenuItem> {
+    val filtered = items.filter { item ->
+        item.id !in unavailableIds &&
+            (
+                query.isBlank() ||
+                    item.name.contains(query, ignoreCase = true) ||
+                    item.category.contains(query, ignoreCase = true) ||
+                    item.restaurantName.contains(query, ignoreCase = true)
+                ) &&
+            item.matchesCategoryFilter(categoryFilter) &&
+            item.matchesDietaryFilter(dietaryFilter)
+    }
+    return when (sortOption) {
+        "Lowest Price" -> filtered.sortedBy { it.priceEtb }
+        "Highest Price" -> filtered.sortedByDescending { it.priceEtb }
+        "Newest" -> filtered.sortedByDescending { it.createdAt }
+        else -> filtered
+    }
+}
 
 data class CartLine(val personId: String, val itemId: String, val qty: Int)
 
@@ -91,6 +153,24 @@ enum class OrderStatus(val label: String) {
     Rejected("Rejected")
 }
 
+/**
+ * Allowed order status transitions. Rejected is reachable from every
+ * non-final state (admin cancellation), but a finished order cannot be
+ * reopened or rejected afterwards.
+ */
+private val allowedOrderTransitions: Map<OrderStatus, Set<OrderStatus>> = mapOf(
+    OrderStatus.Pending to setOf(OrderStatus.Accepted, OrderStatus.Rejected),
+    OrderStatus.Accepted to setOf(OrderStatus.Preparing, OrderStatus.Rejected),
+    OrderStatus.Preparing to setOf(OrderStatus.Ready, OrderStatus.Rejected),
+    OrderStatus.Ready to setOf(OrderStatus.InTransit, OrderStatus.Rejected),
+    OrderStatus.InTransit to setOf(OrderStatus.Delivered, OrderStatus.Rejected),
+    OrderStatus.Delivered to emptySet(),
+    OrderStatus.Rejected to emptySet()
+)
+
+fun isOrderTransitionAllowed(from: OrderStatus, to: OrderStatus): Boolean =
+    from == to || to in allowedOrderTransitions[from].orEmpty()
+
 data class DeliveryAddress(
     val id: String,
     val label: String, // "Work / Office", "Home", "Shop", "Dormitory", "Other"
@@ -120,12 +200,17 @@ data class PlacedOrder(
     val riderName: String = "Amanuel Girma",
     val riderPhone: String = "+251 91 234 5678",
     val vehiclePlate: String = "ET-3-4819 (TVS Motor)",
-    val riderLat: Double = 6.4095,
-    val riderLng: Double = 38.3110,
+    val riderLat: Double = 0.0,
+    val riderLng: Double = 0.0,
     val riderLastUpdated: String = "Updated 30s ago",
     val rejectionReason: String = "",
     val restaurantId: String = "",
-    val riderUid: String = ""
+    val riderUid: String = "",
+    // Coordinates of the restaurant for pickup routes (0 = not recorded).
+    val restaurantLat: Double = 0.0,
+    val restaurantLng: Double = 0.0,
+    // Epoch millis of the last rider location write (0 = unknown).
+    val riderLocationUpdatedAt: Long = 0L
 )
 
 data class Share(val person: Person, val subtotal: Int, val fees: Int) { val due get() = subtotal + fees }
@@ -424,7 +509,11 @@ object Demo {
         MenuItem("m7", "Double Cheese Burger Combo", "Two beef patties, melted cheese, seasoned fries and cold soda.", 340, "Burgers", "🍟", false, true, 15, "r3", "Dilla Burger & Grill"),
         MenuItem("m8", "Chechebsa with Honey", "Shredded flatbread cooked in spiced kibe butter, topped with honey and fresh yogurt.", 190, "Breakfast", "🍳", false, true, 12, "r4", "Campus Central Cafe"),
         MenuItem("m9", "Sparkling Ambo Water", "500ml glass bottle.", 40, "Drinks", "🍾", true, true, 2, "r4", "Campus Central Cafe")
-    )
+    ).mapIndexed { index, item ->
+        // Distinct fixture timestamps so "Newest" ordering is meaningful for
+        // demo items; items posted later carry real, newer timestamps.
+        item.copy(createdAt = System.currentTimeMillis() - index * 3_600_000L)
+    }
 
     val initialCustomers = listOf(
         CustomerUser("c1", "Kidus Tefera", "+251 91 234 5678", "kidus@dilla.edu.et", "Oct 12, 2026", true, 5, "Kebele 01 Piazza, Dilla"),
@@ -626,8 +715,14 @@ class AppVm : ViewModel() {
         role = resolvedRole
         accountStatus = (profile["status"] as? String) ?: "Active"
         (profile["name"] as? String)?.takeIf { it.isNotBlank() }?.let { userName = it }
+        (profile["favoriteRestaurantIds"] as? List<*>)?.let { ids ->
+            favoriteRestaurants.clear()
+            favoriteRestaurants.addAll(ids.filterIsInstance<String>())
+        }
         sessionResolved = true
         repository.registerFcmToken()
+        startNotificationHistoryListener()
+        startLiveOrdersListener(resolvedRole)
         loadPersistedCustomerData()
         loadRoleData(profile)
         onResolved(resolvedRole, accountStatus, null)
@@ -718,6 +813,27 @@ class AppVm : ViewModel() {
         orders.addAll(merged)
     }
 
+    private var ordersRegistration: com.google.firebase.firestore.ListenerRegistration? = null
+
+    /**
+     * Subscribe to live order documents so rider location, status and ETA
+     * changes reach the tracking screens without a manual refresh.
+     */
+    private fun startLiveOrdersListener(role: Role) {
+        ordersRegistration?.remove()
+        ordersRegistration = when (role) {
+            Role.Customer -> repository.listenCustomerOrders(
+                onUpdate = { mergeRemoteOrders(it) },
+                onError = { syncError = it.localizedMessage }
+            )
+            Role.Rider -> repository.listenRiderOrders(
+                onUpdate = { mergeRemoteOrders(it) },
+                onError = { syncError = it.localizedMessage }
+            )
+            else -> null
+        }
+    }
+
     /** Admin action: approve a pending Firebase account. */
     fun approveAccount(account: PendingAccount) {
         repository.updateAccountStatus(
@@ -761,6 +877,10 @@ class AppVm : ViewModel() {
 
     fun signOutAccount() {
         repository.signOutCurrentUser()
+        stopNotificationHistoryListener()
+        ordersRegistration?.remove()
+        ordersRegistration = null
+        notifications.clear()
         role = null
         uid = null
         accountStatus = null
@@ -771,18 +891,40 @@ class AppVm : ViewModel() {
         authStage = AuthStage.SIGN_IN
     }
 
-    // Notification System State
-    val notifications = mutableStateListOf<NotificationModel>().apply {
-        add(
-            NotificationModel(
-                id = "notif_1",
-                title = "Order in Transit 🛵",
-                message = "Rider Amanuel Girma is on the way with your order #DF-88219.",
-                timestamp = "5 mins ago",
-                isRead = false,
-                orderId = "DF-88219"
-            )
+    // Notification System State - history is mirrored to
+    // users/{uid}/notifications and merged back from Firestore.
+    val notifications = mutableStateListOf<NotificationModel>()
+    private var notificationRegistration: com.google.firebase.firestore.ListenerRegistration? = null
+    private var notificationListenerUid: String? = null
+
+    /** Merge the remote history over the local list without duplicates. */
+    private fun mergeRemoteNotifications(remote: List<NotificationModel>) {
+        remote.forEach { remoteNotif ->
+            val idx = notifications.indexOfFirst { it.id == remoteNotif.id }
+            if (idx >= 0) notifications[idx] = remoteNotif
+            else notifications.add(remoteNotif)
+        }
+        val sorted = notifications.sortedByDescending { it.createdAt }
+        notifications.clear()
+        notifications.addAll(sorted)
+    }
+
+    fun startNotificationHistoryListener() {
+        val uid = repository.currentUserId ?: return
+        if (notificationListenerUid == uid && notificationRegistration != null) return
+        notificationRegistration?.remove()
+        notificationListenerUid = uid
+        notificationRegistration = repository.listenUserNotifications(
+            userId = uid,
+            onUpdate = { remote -> mergeRemoteNotifications(remote) },
+            onError = { syncError = it.localizedMessage }
         )
+    }
+
+    fun stopNotificationHistoryListener() {
+        notificationRegistration?.remove()
+        notificationRegistration = null
+        notificationListenerUid = null
     }
 
     fun sendNotification(
@@ -794,7 +936,7 @@ class AppVm : ViewModel() {
     ) {
         val newNotif = NotificationModel(
             id = "notif_" + System.currentTimeMillis(),
-            userId = "user_me",
+            userId = repository.currentUserId ?: "user_me",
             role = role,
             title = title,
             message = message,
@@ -804,12 +946,14 @@ class AppVm : ViewModel() {
             restaurantId = restaurantId
         )
         notifications.add(0, newNotif)
+        repository.currentUserId?.let { uid -> repository.saveUserNotification(uid, newNotif) }
     }
 
     fun markNotificationAsRead(id: String) {
         val idx = notifications.indexOfFirst { it.id == id }
         if (idx >= 0) {
             notifications[idx] = notifications[idx].copy(isRead = true)
+            repository.currentUserId?.let { uid -> repository.markUserNotificationRead(uid, id) }
         }
     }
 
@@ -817,6 +961,7 @@ class AppVm : ViewModel() {
         notifications.indices.forEach { i ->
             notifications[i] = notifications[i].copy(isRead = true)
         }
+        repository.currentUserId?.let { uid -> repository.markAllUserNotificationsRead(uid) }
     }
 
     // Food Category State Management (Global & Restaurant-created)
@@ -976,8 +1121,14 @@ class AppVm : ViewModel() {
         }
     }
 
-    // Customer Favorites State Management
-    val favoriteRestaurants = mutableStateListOf<String>().apply { add("r1"); add("r2") }
+    fun markAdminNotificationRead(id: String) {
+        val idx = adminNotifications.indexOfFirst { it.id == id }
+        if (idx >= 0) adminNotifications[idx] = adminNotifications[idx].copy(isRead = true)
+        repository.markAdminNotificationRead(id)
+    }
+
+    // Customer Favorites State Management - persisted on users/{uid}.
+    val favoriteRestaurants = mutableStateListOf<String>()
 
     fun toggleFavorite(restaurantId: String) {
         if (restaurantId in favoriteRestaurants) {
@@ -985,6 +1136,13 @@ class AppVm : ViewModel() {
         } else {
             favoriteRestaurants.add(restaurantId)
         }
+        val uid = repository.currentUserId ?: return
+        repository.updateUserProfile(
+            uid,
+            mapOf("favoriteRestaurantIds" to favoriteRestaurants.toList()),
+            onSuccess = {},
+            onError = { syncError = it.localizedMessage }
+        )
     }
 
     // Customer Address State Management
@@ -1061,6 +1219,50 @@ class AppVm : ViewModel() {
 
     fun deleteMenuItem(itemId: String) {
         restaurantMenuList.removeAll { it.id == itemId }
+    }
+
+    /** Admin: verify or reject the halal certification of a dish. */
+    fun setHalalVerification(itemId: String, status: String) {
+        val idx = restaurantMenuList.indexOfFirst { it.id == itemId }
+        if (idx < 0) return
+        val item = restaurantMenuList[idx]
+        restaurantMenuList[idx] = item.copy(
+            isHalal = status == "Verified",
+            halalVerificationStatus = status,
+            updatedAt = System.currentTimeMillis()
+        )
+        addAuditLog("HALAL_VERIFICATION", item.name, "Halal certification set to $status")
+    }
+
+    /** Admin: explicitly flag a dish as a family portion (or clear the flag). */
+    fun toggleFamilySize(itemId: String) {
+        val idx = restaurantMenuList.indexOfFirst { it.id == itemId }
+        if (idx < 0) return
+        val item = restaurantMenuList[idx]
+        val updated = item.copy(
+            isFamilySize = !item.isFamilySize,
+            updatedAt = System.currentTimeMillis()
+        )
+        restaurantMenuList[idx] = updated
+        addAuditLog("FAMILY_SIZE_CHANGED", item.name, "Family-size flag = ${updated.isFamilySize}")
+    }
+
+    /** Admin: hide or re-enable a dish for ordering. */
+    fun toggleMenuItemAvailability(itemId: String) {
+        if (itemId in unavailable) unavailable.remove(itemId) else unavailable.add(itemId)
+        val name = restaurantMenuList.firstOrNull { it.id == itemId }?.name ?: itemId
+        addAuditLog(
+            "MENU_AVAILABILITY",
+            name,
+            if (itemId in unavailable) "Marked unavailable" else "Marked available"
+        )
+    }
+
+    /** Reset every customer filter chip and the sort option. */
+    fun clearCustomerFilters() {
+        activeCategoryFilter = "All Feeds"
+        activeDietaryFilter = "All Cuisines"
+        activeSortOption = "Lowest Price"
     }
 
     fun toggleRestaurantOpenStatus() {
@@ -1364,7 +1566,14 @@ class AppVm : ViewModel() {
 
     fun startOrder(group: Boolean) { groupMode = group; activeId = "me"; cart.clear(); splitOn = group; scheduledFor = null }
 
-    fun price(itemId: String) = menu.first { it.id == itemId }.priceEtb
+    fun price(itemId: String) =
+        (menu.firstOrNull { it.id == itemId } ?: restaurantMenuList.firstOrNull { it.id == itemId })
+            ?.priceEtb ?: 0
+
+    /** Resolve a cart line item from either the demo menu or the live restaurant menu. */
+    fun menuItem(itemId: String): MenuItem? =
+        menu.firstOrNull { it.id == itemId } ?: restaurantMenuList.firstOrNull { it.id == itemId }
+
     fun qtyOf(pid: String, itemId: String) = cart.firstOrNull { it.personId == pid && it.itemId == itemId }?.qty ?: 0
     fun add(pid: String, itemId: String) {
         val i = cart.indexOfFirst { it.personId == pid && it.itemId == itemId }
@@ -1415,13 +1624,17 @@ class AppVm : ViewModel() {
             payment = payment,
             deliveryAddress = selectedAddress,
             pickupLocation = "${restaurant.name}, ${restaurant.address}",
-            riderName = "Amanuel Girma",
-            riderPhone = "+251 91 234 5678",
-            vehiclePlate = "ET-3-4819 (TVS Motor)",
-            riderLat = restaurant.lat,
-            riderLng = restaurant.lng,
-            riderLastUpdated = "Rider Assigned",
-            restaurantId = restaurant.id
+            // No rider is assigned yet; the fields are filled in when a
+            // rider accepts the job (acceptRiderJob).
+            riderName = "",
+            riderPhone = "",
+            vehiclePlate = "",
+            riderLat = 0.0,
+            riderLng = 0.0,
+            riderLastUpdated = "Awaiting rider assignment",
+            restaurantId = restaurant.id,
+            restaurantLat = restaurant.lat,
+            restaurantLng = restaurant.lng
         )
         orders.add(0, newOrder)
         cart.clear(); activeId = "me"
@@ -1486,6 +1699,10 @@ class AppVm : ViewModel() {
         val i = orders.indexOfFirst { it.id == id }
         if (i >= 0) {
             val oldStatus = orders[i].status
+            if (!isOrderTransitionAllowed(oldStatus, s)) {
+                syncError = "Cannot change order $id from \"${oldStatus.label}\" to \"${s.label}\"."
+                return
+            }
             orders[i] = orders[i].copy(status = s)
             if (id in remoteOrderIds && oldStatus != s) {
                 repository.updateOrderStatus(

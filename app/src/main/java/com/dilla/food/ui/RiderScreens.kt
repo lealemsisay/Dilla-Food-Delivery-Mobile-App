@@ -1,5 +1,13 @@
 package com.dilla.food.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.os.Looper
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -22,7 +30,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
+import androidx.core.content.ContextCompat
 import com.dilla.food.data.*
+import kotlinx.coroutines.awaitCancellation
 
 @Composable
 fun RiderMainShell(
@@ -36,7 +46,8 @@ fun RiderMainShell(
         "Active Jobs" to Icons.Default.ShoppingCart,
         "Dashboard" to Icons.Default.Home,
         "Earnings" to Icons.Default.Place,
-        "Settings" to Icons.Default.Settings
+        "Settings" to Icons.Default.Settings,
+        "Alerts" to Icons.Default.Notifications
     )
 
     GlobalRoleDrawer(
@@ -51,7 +62,7 @@ fun RiderMainShell(
                 "history" -> selectedTab = 2
                 "earnings" -> selectedTab = 2
                 "reports" -> selectedTab = 2
-                "notifications" -> selectedTab = 1
+                "notifications" -> selectedTab = 4
                 "profile" -> onOpenProfile()
                 "settings" -> selectedTab = 3
                 "change_pass" -> onOpenChangePass()
@@ -93,11 +104,11 @@ fun RiderMainShell(
                                 Spacer(Modifier.width(8.dp))
                                 Column {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text("Amanuel Girma", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = InkColor)
+                                        Text(vm.userName, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = InkColor)
                                         Spacer(Modifier.width(4.dp))
-                                        StatusChip("Approved Rider", TertiaryColor)
+                                        StatusChip("Rider", TertiaryColor)
                                     }
-                                    Text("TVS Motor · ET-3-4819", fontSize = 11.sp, color = GrayColor)
+                                    Text("Live delivery partner", fontSize = 11.sp, color = GrayColor)
                                 }
                             }
                             IconButton(onClick = onSignOut) {
@@ -137,7 +148,8 @@ fun RiderMainShell(
                     0 -> RiderJobsView(vm)
                     1 -> RiderDashboardView(vm)
                     2 -> RiderEarningsView(vm)
-                    else -> RiderSettingsView(vm, onSignOut)
+                    3 -> RiderSettingsView(vm, onSignOut)
+                    else -> CustomerNotificationCenter(vm, {}, openDrawer)
                 }
             }
         }
@@ -217,7 +229,10 @@ private fun RiderJobsView(vm: AppVm) {
 
                         Spacer(Modifier.height(8.dp))
                         // Interactive TomTom Navigation Map View Component
-                        TomTomMapView(order = o)
+                        TomTomMapView(order = o, navigateToPickup = o.status == OrderStatus.Ready)
+                        if (o.status == OrderStatus.InTransit) {
+                            RiderLiveLocationSharer(order = o)
+                        }
 
                         Spacer(Modifier.height(10.dp))
                         if (o.status == OrderStatus.Ready) {
@@ -428,4 +443,62 @@ private fun ReportRow(label: String, value: String) {
         Text(label, fontSize = 12.sp, color = GrayColor)
         Text(value, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = InkColor)
     }
+}
+
+/**
+ * While a delivery is in transit, stream the rider's device location into the
+ * order document so the customer's tracking map updates in real time.
+ */
+@Composable
+private fun RiderLiveLocationSharer(order: PlacedOrder) {
+    val context = LocalContext.current
+    val repository = remember { FirebaseRepository() }
+    var hasPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.ACCESS_FINE_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    val launcher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted -> hasPermission = granted }
+
+    LaunchedEffect(Unit) {
+        if (!hasPermission) launcher.launch(Manifest.permission.ACCESS_FINE_LOCATION)
+    }
+
+    LaunchedEffect(hasPermission, order.id) {
+        if (!hasPermission) return@LaunchedEffect
+        val manager = context.getSystemService(LocationManager::class.java) ?: return@LaunchedEffect
+        val listener = object : LocationListener {
+            override fun onLocationChanged(location: Location) {
+                repository.updateRiderLocation(order.id, location.latitude, location.longitude)
+            }
+
+            override fun onProviderEnabled(provider: String) {}
+            override fun onProviderDisabled(provider: String) {}
+            @Deprecated("Deprecated in Java")
+            override fun onStatusChanged(provider: String?, status: Int, extras: android.os.Bundle?) {}
+        }
+        val provider = when {
+            manager.isProviderEnabled(LocationManager.GPS_PROVIDER) -> LocationManager.GPS_PROVIDER
+            manager.isProviderEnabled(LocationManager.NETWORK_PROVIDER) -> LocationManager.NETWORK_PROVIDER
+            else -> null
+        } ?: return@LaunchedEffect
+        manager.requestLocationUpdates(provider, 15_000L, 25f, listener, Looper.getMainLooper())
+        try {
+            awaitCancellation()
+        } finally {
+            manager.removeUpdates(listener)
+        }
+    }
+
+    Text(
+        if (hasPermission) "Live GPS sharing is on while this delivery is active."
+        else "Allow location access to share your live position with the customer.",
+        fontSize = 10.sp,
+        color = GrayColor
+    )
 }

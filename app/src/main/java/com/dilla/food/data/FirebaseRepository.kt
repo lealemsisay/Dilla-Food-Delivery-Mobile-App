@@ -17,6 +17,7 @@ import com.google.firebase.auth.PhoneAuthProvider
 import com.google.firebase.firestore.DocumentReference
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.QuerySnapshot
 import com.google.firebase.firestore.SetOptions
@@ -798,6 +799,8 @@ class FirebaseRepository(
             "riderLastUpdated" to order.riderLastUpdated,
             "userId" to (currentUserId ?: "customer_guest"),
             "restaurantId" to order.restaurantId,
+            "restaurantLat" to order.restaurantLat,
+            "restaurantLng" to order.restaurantLng,
             "riderUid" to order.riderUid,
             "createdAt" to System.currentTimeMillis()
         )
@@ -824,6 +827,43 @@ class FirebaseRepository(
             .get()
             .addOnSuccessListener { snapshots -> onSuccess(snapshots.mapOrderDocuments()) }
             .addOnFailureListener { onError(it) }
+    }
+
+    /**
+     * Live customer order stream: rider position, status and ETA changes are
+     * pushed to the tracking screens as soon as they are written.
+     */
+    fun listenCustomerOrders(
+        onUpdate: (List<PlacedOrder>) -> Unit,
+        onError: ((Exception) -> Unit)? = null
+    ): ListenerRegistration? {
+        val uid = currentUserId ?: return null
+        return firestore.collection("orders")
+            .whereEqualTo("userId", uid)
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    onError?.invoke(error)
+                    return@addSnapshotListener
+                }
+                if (snapshot != null) onUpdate(snapshot.mapOrderDocuments())
+            }
+    }
+
+    /** Live rider order stream for active deliveries. */
+    fun listenRiderOrders(
+        onUpdate: (List<PlacedOrder>) -> Unit,
+        onError: ((Exception) -> Unit)? = null
+    ): ListenerRegistration? {
+        val uid = currentUserId ?: return null
+        return firestore.collection("orders")
+            .whereEqualTo("riderUid", uid)
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    onError?.invoke(error)
+                    return@addSnapshotListener
+                }
+                if (snapshot != null) onUpdate(snapshot.mapOrderDocuments())
+            }
     }
 
     /** Load the orders placed at a restaurant (matched by restaurant name). */
@@ -911,20 +951,23 @@ class FirebaseRepository(
                     addressText = address?.get("addressText") as? String ?: "",
                     landmark = address?.get("landmark") as? String ?: "",
                     areaZone = address?.get("areaZone") as? String ?: "",
-                    latitude = (address?.get("latitude") as? Number)?.toDouble() ?: 6.4083,
-                    longitude = (address?.get("longitude") as? Number)?.toDouble() ?: 38.3102,
+                    latitude = (address?.get("latitude") as? Number)?.toDouble() ?: 0.0,
+                    longitude = (address?.get("longitude") as? Number)?.toDouble() ?: 0.0,
                     userId = data["userId"] as? String ?: ""
                 ),
                 pickupLocation = data["pickupLocation"] as? String ?: "",
                 riderName = data["riderName"] as? String ?: "",
                 riderPhone = data["riderPhone"] as? String ?: "",
                 vehiclePlate = data["vehiclePlate"] as? String ?: "",
-                riderLat = (data["riderLat"] as? Number)?.toDouble() ?: 6.4095,
-                riderLng = (data["riderLng"] as? Number)?.toDouble() ?: 38.3110,
+                riderLat = (data["riderLat"] as? Number)?.toDouble() ?: 0.0,
+                riderLng = (data["riderLng"] as? Number)?.toDouble() ?: 0.0,
                 riderLastUpdated = data["riderLastUpdated"] as? String ?: "",
                 rejectionReason = data["rejectionReason"] as? String ?: "",
                 restaurantId = data["restaurantId"] as? String ?: "",
-                riderUid = data["riderUid"] as? String ?: ""
+                riderUid = data["riderUid"] as? String ?: "",
+                restaurantLat = (data["restaurantLat"] as? Number)?.toDouble() ?: 0.0,
+                restaurantLng = (data["restaurantLng"] as? Number)?.toDouble() ?: 0.0,
+                riderLocationUpdatedAt = (data["updatedAt"] as? Number)?.toLong() ?: 0L
             )
         }
 
@@ -1743,8 +1786,7 @@ class FirebaseRepository(
     fun listenAdminNotifications(
         onUpdate: (List<AdminNotification>) -> Unit,
         onError: ((Exception) -> Unit)? = null
-    ) {
-        firestore.collection("adminNotifications")
+    ) {        firestore.collection("adminNotifications")
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
                     onError?.invoke(error)
@@ -1779,11 +1821,97 @@ class FirebaseRepository(
             }
     }
 
+    fun markAdminNotificationRead(notificationId: String) {
+        firestore.collection("adminNotifications")
+            .document(notificationId)
+            .update("isRead", true)
+    }
+
+    /* ------------------------------------------------ per-user notification history */
+
+    /** Live notification history stored at `users/{uid}/notifications`. */
+    fun listenUserNotifications(
+        userId: String,
+        onUpdate: (List<NotificationModel>) -> Unit,
+        onError: ((Exception) -> Unit)? = null
+    ): ListenerRegistration {
+        return firestore.collection("users")
+            .document(userId)
+            .collection("notifications")
+            .orderBy("createdAt", Query.Direction.DESCENDING)
+            .limit(100)
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    onError?.invoke(error)
+                    return@addSnapshotListener
+                }
+                if (snapshot == null) return@addSnapshotListener
+                val list = snapshot.documents.mapNotNull { doc ->
+                    val title = doc.getString("title") ?: return@mapNotNull null
+                    NotificationModel(
+                        id = doc.getString("id") ?: doc.id,
+                        userId = doc.getString("userId") ?: userId,
+                        title = title,
+                        message = doc.getString("message") ?: "",
+                        timestamp = doc.getString("timestamp") ?: "Just Now",
+                        isRead = doc.getBoolean("isRead") ?: false,
+                        orderId = doc.getString("orderId"),
+                        restaurantId = doc.getString("restaurantId"),
+                        createdAt = doc.getLong("createdAt") ?: System.currentTimeMillis()
+                    )
+                }
+                onUpdate(list)
+            }
+    }
+
+    /** Persist one notification in the signed-in user's history. */
+    fun saveUserNotification(userId: String, notification: NotificationModel) {
+        firestore.collection("users")
+            .document(userId)
+            .collection("notifications")
+            .document(notification.id)
+            .set(
+                mapOf(
+                    "id" to notification.id,
+                    "userId" to userId,
+                    "role" to notification.role.name,
+                    "title" to notification.title,
+                    "message" to notification.message,
+                    "timestamp" to notification.timestamp,
+                    "isRead" to notification.isRead,
+                    "orderId" to notification.orderId,
+                    "restaurantId" to notification.restaurantId,
+                    "createdAt" to notification.createdAt
+                ),
+                SetOptions.merge()
+            )
+    }
+
+    fun markUserNotificationRead(userId: String, notificationId: String) {
+        firestore.collection("users")
+            .document(userId)
+            .collection("notifications")
+            .document(notificationId)
+            .update("isRead", true)
+    }
+
+    fun markAllUserNotificationsRead(userId: String) {
+        firestore.collection("users")
+            .document(userId)
+            .collection("notifications")
+            .whereEqualTo("isRead", false)
+            .get()
+            .addOnSuccessListener { snapshot ->
+                val batch = firestore.batch()
+                snapshot.documents.forEach { batch.update(it.reference, "isRead", true) }
+                batch.commit()
+            }
+    }
+
     fun listenRiderApplications(
         onUpdate: (List<RiderApplication>) -> Unit,
         onError: ((Exception) -> Unit)? = null
-    ) {
-        firestore.collection("riderApplications")
+    ) {        firestore.collection("riderApplications")
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
                     onError?.invoke(error)
